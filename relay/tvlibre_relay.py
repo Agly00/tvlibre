@@ -22,7 +22,7 @@ import collections, hashlib, io, json, math, os, re, shutil, socket, struct, sub
 import urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.12.3"
+VERSION = "1.12.4"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -3108,6 +3108,44 @@ WantedBy=multi-user.target
 AIRPLAY_RX = AirPlayReceiver()
 
 
+# ---------------------------------------------------------------- tvdiag : tout le diagnostic en une commande
+TVDIAG = r"""#!/bin/sh
+# tvdiag : état complet de TV Libre sur le Raspberry, à copier-coller tel quel (aucun identifiant IPTV)
+mask() { sed -E 's#/(live|movie|series|timeshift)/[^/ ]+/[^/ ]+/#/\1/***/***/#g; s#(username|password|token)=[^& "]+#\1=***#g'; }
+echo "=== TV LIBRE · $(date '+%d/%m %H:%M:%S') · $(hostname) ==="
+echo "relais : $(curl -s -m 5 http://127.0.0.1:8090/status | grep -o '"version": *"[^"]*"')"
+echo "app télé : $(systemctl is-active tvlibre-tv) · relais : $(systemctl is-active tvlibre-relay) · airplay : $(systemctl is-active tvlibre-airplay 2>/dev/null)"
+echo "état télé : $(curl -s -m 3 http://127.0.0.1:8091/state)"
+echo "temp : $(vcgencmd measure_temp 2>/dev/null) · $(vcgencmd get_throttled 2>/dev/null) · charge : $(cut -d' ' -f1-3 /proc/loadavg)"
+P=$(systemctl show -p MainPID --value tvlibre-tv)
+[ "$P" != "0" ] && echo "app télé : pid $P · fichiers ouverts $(ls /proc/$P/fd 2>/dev/null | wc -l) · mémoire $(ps -o rss= -p $P | awk '{printf "%d Mo", $1/1024}') · cpu $(ps -o %cpu= -p $P)%"
+echo "écran : $(tr -d '\n ' < /etc/tvlibre/eglfs.json 2>/dev/null)"
+for f in /sys/class/drm/card*-HDMI-A-*; do echo "  $(basename $f) : $(cat $f/status) · EDID $(cat $f/edid 2>/dev/null | wc -c) o"; done
+echo "wifi : $(iwgetid -r 2>/dev/null) $(awk 'NR==3{print $4" dBm"}' /proc/net/wireless)"
+echo; echo "--- sonde (rapport) ---"; curl -s -m 10 http://127.0.0.1:8091/sonde/rapport | head -25
+echo; echo "--- sonde (dernières mesures) ---"
+curl -s -m 10 http://127.0.0.1:8091/sonde/brut | grep -vE '"ev": "(mesure)"' | tail -8 | cut -c1-400
+curl -s -m 10 http://127.0.0.1:8091/sonde/brut | grep '"ev": "mesure"' | tail -3 | cut -c1-400
+echo; echo "--- app télé (journal, 15 min) ---"
+journalctl -u tvlibre-tv --since "-15 min" --no-pager -o short-iso | grep -v cec-ctl | grep -vE "Export failed|libcuda" | tail -20 | mask
+echo "Export failed (15 min) : $(journalctl -u tvlibre-tv --since '-15 min' --no-pager | grep -c 'Export failed') · plantages : $(journalctl -u tvlibre-tv --since '-15 min' --no-pager | grep -cE 'SEGV|ABRT')"
+echo; echo "--- relais (journal, 15 min) ---"
+journalctl -u tvlibre-relay --since "-15 min" --no-pager -o short-iso | tail -15 | mask
+echo "=== fin ==="
+"""
+
+
+def install_tvdiag():
+    try:
+        p = "/usr/local/bin/tvdiag"
+        if not os.path.exists(p) or open(p).read() != TVDIAG:
+            with open(p, "w") as f:
+                f.write(TVDIAG)
+            os.chmod(p, 0o755)
+    except OSError as e:
+        log("tvdiag non installé :", e)
+
+
 # ---------------------------------------------------------------- grille pour VLC sur l'Apple TV (sans câble HDMI)
 # L'Apple TV refuse les adresses envoyées par le Pi en AirPlay (tvOS 26). À la place, l'app VLC de l'Apple TV
 # ouvre http://tvlibre.local:8090/tv.m3u : la grille de la télé, chaque chaîne pointant vers le relais
@@ -3827,6 +3865,7 @@ def main():
     threading.Thread(target=updater, daemon=True).start()
     threading.Thread(target=TV_INSTALL.loop, daemon=True).start()
     threading.Thread(target=AIRPLAY_RX.loop, daemon=True).start()
+    install_tvdiag()
     srv = Server(("0.0.0.0", PORT), Handler)
     log("TV Libre relais %s sur le port %d" % (VERSION, PORT))
     srv.serve_forever()
