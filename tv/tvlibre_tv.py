@@ -194,7 +194,7 @@ class Catalog(QObject):
         self._all_movies = sum(rows.values(), [])
         recent = sorted(self._all_movies, key=lambda m: -m["added"])[:40]
         self._movie_rows = [{"title": "Ajoutés récemment", "items": recent}] + [
-            {"title": vcats.get(k, "Films"), "items": v[:40]} for k, v in list(rows.items())[:12]]
+            {"title": vcats.get(k, "Films"), "items": v[:100]} for k, v in rows.items()]   # toutes les catégories
         scats = {str(c["category_id"]): c.get("category_name") for c in (self.xt.api("get_series_categories") or [])}
         series = self.xt.api("get_series") or []
         srows = {}
@@ -202,7 +202,7 @@ class Catalog(QObject):
             srows.setdefault(str(s.get("category_id")), []).append({
                 "id": str(s.get("series_id")), "name": s.get("name") or "", "poster": s.get("cover") or "", "kind": "series"})
         self._all_series = sum(srows.values(), [])
-        self._series_rows = [{"title": scats.get(k, "Séries"), "items": v[:40]} for k, v in list(srows.items())[:12]]
+        self._series_rows = [{"title": scats.get(k, "Séries"), "items": v[:100]} for k, v in srows.items()]
 
     def _load_fallback(self):
         """Liste Netplus (M3U) : repli pour les chaînes de la grille"""

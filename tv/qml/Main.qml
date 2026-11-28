@@ -36,7 +36,7 @@ Window {
     property int epgTick: 0
 
     readonly property int gridCols: 4
-    readonly property var pages: ["Direct", "Films", "Séries", "Enregistrés", "Programme TV"]
+    readonly property var pages: ["Direct", "Films", "Séries", "Enregistrés", "Programme TV", "Rechercher"]
     // Programme TV : ligne (chaîne), curseur (heure visée), début de la fenêtre affichée
     property int guideRow: 0
     property real guideCursor: Date.now() / 1000
@@ -44,8 +44,8 @@ Window {
     readonly property real guideSpan: 3 * 3600
     property int guideTick: 0
     property string toast: ""
-    property bool searchActive: false
-    readonly property var rows: searchActive ? catalog.searchRows : page === 1 ? catalog.movieRows : page === 2 ? catalog.seriesRows : []
+    readonly property bool searchActive: page === 5
+    readonly property var rows: page === 5 ? catalog.searchRows : page === 1 ? catalog.movieRows : page === 2 ? catalog.seriesRows : []
 
     Connections {
         target: catalog
@@ -72,9 +72,8 @@ Window {
         // Recherche tapée sur le téléphone : résultats (chaînes, films, séries) à la place des rangées
         function onSearchRequest(q) {
             catalog.search(q)
-            searchActive = q.length > 0
             if (player.playing && player.item.kind !== "live") player.stop()
-            mode = "menu"; page = 1; rowIndex = 0; area = searchActive ? "rows" : "rail"
+            mode = "menu"; page = 5; rowIndex = 0; area = (q.length > 0 && catalog.searchRows.length && catalog.searchRows[0].items.length) ? "rows" : "rail"
         }
     }
 
@@ -197,7 +196,7 @@ Window {
                 else if (it.kind === "live") { player.play(it); mode = "live"; showBanner() }
                 else { player.play(it); mode = "vod"; showBanner() }
             }
-            else if (k === "back") { if (searchActive) { searchActive = false; rowIndex = 0 } else area = "rail" }
+            else if (k === "back") area = "rail"
         }
     }
 
@@ -413,11 +412,19 @@ Window {
                     }
                 }
 
+                // -------- Rechercher : on écrit avec le clavier du téléphone
+                Text {
+                    visible: page === 5 && rows.length === 0 && !catalog.loading
+                    anchors.centerIn: parent; width: parent.width * 0.7; horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.WordWrap; color: dim; font.pixelSize: 32
+                    text: "Tape ta recherche sur le téléphone\n(Télécommande → « Rechercher sur la télé »)\n\nchaînes, films et séries"
+                }
+
                 // -------- Films / Séries : rangées d'affiches
                 ListView {
                     id: rowsView
                     anchors.fill: parent
-                    visible: (page === 1 || page === 2) && !catalog.loading
+                    visible: (page === 1 || page === 2 || page === 5) && !catalog.loading
                     model: rows
                     currentIndex: rowIndex
                     spacing: 30; clip: true
