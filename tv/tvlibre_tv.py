@@ -434,6 +434,25 @@ class Catalog(QObject):
 
 # ---------------------------------------------------------------- lecture (mpv)
 
+def hdmi_audio_device():
+    """Son par la prise HDMI où la télé est branchée (sinon ALSA envoie vers la prise casque du Raspberry).
+    Prise HDMI-A-1 → carte vc4hdmi0, HDMI-A-2 → vc4hdmi1 ; la télé est celle qui a des données EDID."""
+    try:
+        for d in sorted(os.listdir("/sys/class/drm")):
+            m = re.match(r"card\d+-HDMI-A-(\d)$", d)
+            if not m:
+                continue
+            try:
+                with open(os.path.join("/sys/class/drm", d, "edid"), "rb") as f:
+                    if f.read():
+                        return "alsa/hdmi:CARD=vc4hdmi%d,DEV=0" % (int(m.group(1)) - 1)
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return "auto"
+
+
 class Player(QObject):
     streamFailed = Signal()
     """Une seule lecture à la fois : le compte n'accepte qu'une connexion. Le relais est prévenu (/busy) pour que
@@ -452,7 +471,7 @@ class Player(QObject):
         if not demo:
             import mpv
             self.mpv = mpv.MPV(
-                vo="libmpv",
+                vo="libmpv", audio_device=hdmi_audio_device(),
                 hwdec="drm,drm-copy,v4l2m2m-copy,auto-safe",       # circuits vidéo du Raspberry
                 cache="yes", demuxer_max_bytes="150MiB", demuxer_readahead_secs="30",
                 network_timeout="20", user_agent=UA,
@@ -645,7 +664,7 @@ def register_video_item():
         def __init__(self, parent=None):
             super().__init__(parent)
             self.frameReady.connect(self.update)
-            self.setMirrorVertically(True)
+            # Pas de miroir : mpv dessine déjà dans le sens d'OpenGL que Qt affiche (avec, l'image était à l'envers)
 
         def createRenderer(self):
             self._renderer = Renderer(self)           # gardé : sinon Python le libère sous les pieds de Qt
