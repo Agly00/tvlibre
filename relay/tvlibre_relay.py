@@ -22,7 +22,7 @@ import collections, hashlib, io, json, math, os, re, shutil, socket, struct, sub
 import urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.10.0"
+VERSION = "1.10.1"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -2715,7 +2715,7 @@ Environment=QT_QPA_EGLFS_KMS_ATOMIC=1
 Environment=QT_QPA_EGLFS_ALWAYS_SET_MODE=1
 Environment=HOME=/root
 # La télécommande de la télé (HDMI-CEC) : le Raspberry se déclare lecteur, la télé lui transmet les touches
-ExecStartPre=-/usr/bin/cec-ctl -d /dev/cec0 --playback -S
+ExecStartPre=-/bin/sh -c 'for d in /dev/cec*; do /usr/bin/cec-ctl -d "$d" --playback -S >/dev/null; done'
 ExecStart=/opt/tvlibre-tv/venv/bin/python /opt/tvlibre-tv/tvlibre_tv.py
 Restart=always
 RestartSec=5
@@ -2921,7 +2921,8 @@ class TvInstaller:
             fd = os.open("/etc/tvlibre/tv.json", os.O_WRONLY | os.O_CREAT, 0o600)
             with os.fdopen(fd, "w") as f:
                 json.dump({"server": "", "username": "", "password": ""}, f)
-        self.write_eglfs()
+        if self.write_eglfs():
+            changed = True
         self.force_hdmi()
         unit = "/etc/systemd/system/tvlibre-tv.service"
         cur = open(unit).read() if os.path.exists(unit) else None
@@ -2941,35 +2942,58 @@ class TvInstaller:
             subprocess.run(["systemctl", "start", "tvlibre-tv.service"], capture_output=True, timeout=60)
 
     @staticmethod
-    def write_eglfs():
-        """Carte graphique qui porte la prise HDMI (sur le Raspberry 4, pas toujours card0)"""
-        card = None
+    def hdmi_port():
+        """(carte, n° de prise) où la télé est vraiment branchée : celle qui a des données EDID. La sortie forcée
+        dans cmdline.txt paraît « branchée » sans télé derrière ; le Raspberry 4 a deux prises (HDMI-A-1 près de
+        l'alimentation, HDMI-A-2 à côté)."""
+        card, found = None, None
         if os.path.isdir("/sys/class/drm"):
             for d in sorted(os.listdir("/sys/class/drm")):
-                m = re.match(r"(card\d+)-HDMI-A-1$", d)
-                if m:
-                    card = m.group(1)
-                    break
-        cfg = {"device": "/dev/dri/%s" % (card or "card1"), "hwcursor": False,
-               "outputs": [{"name": "HDMI1", "mode": "1920x1080"}]}
+                m = re.match(r"(card\d+)-HDMI-A-(\d)$", d)
+                if not m:
+                    continue
+                card = card or m.group(1)
+                try:
+                    edid = os.path.getsize(os.path.join("/sys/class/drm", d, "edid"))
+                except OSError:
+                    edid = 0
+                if edid > 0 and found is None:
+                    card, found = m.group(1), int(m.group(2))
+        return card or "card1", found
+
+    def write_eglfs(self):
+        card, port = self.hdmi_port()
+        port = port or 1
+        outs = [{"name": "HDMI%d" % n, "mode": "1920x1080" if n == port else "off"} for n in (1, 2)]
+        cfg = {"device": "/dev/dri/%s" % card, "hwcursor": False, "outputs": outs}
         txt = json.dumps(cfg, indent=1)
         p = "/etc/tvlibre/eglfs.json"
         if not os.path.exists(p) or open(p).read() != txt:
             with open(p, "w") as f:
                 f.write(txt)
+            self.note("écran sur la prise HDMI %d" % port)
+            return True
+        return False
 
     def force_hdmi(self):
         """Sortie HDMI en 1080p même si la télé n'est pas branchée au démarrage (sinon l'écran reste noir
-        quand on la branche ensuite). Pris en compte au prochain redémarrage."""
+        quand on la branche ensuite), sur la prise où la télé a été vue. Pris en compte au prochain redémarrage."""
+        _card, port = self.hdmi_port()
         for p in ("/boot/firmware/cmdline.txt", "/boot/cmdline.txt"):
             if not os.path.exists(p):
                 continue
             line = open(p).read().strip()
-            if "video=HDMI-A-1" not in line:
+            want = "video=HDMI-A-%d:1920x1080@60D" % (port or 1)
+            if want in line.split() or (port is None and "video=HDMI-A-" in line):
+                return
+            if not os.path.exists(p + ".avant-tvlibre"):
                 shutil.copy(p, p + ".avant-tvlibre")
-                with open(p, "w") as f:
-                    f.write(line + " video=HDMI-A-1:1920x1080@60D\n")
-                self.note("sortie HDMI 1080p forcée (au prochain redémarrage)")
+            line = " ".join(t for t in line.split() if not t.startswith("video=HDMI-A-")) + " " + want
+            with open(p, "w") as f:
+                f.write(line + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+            self.note("sortie HDMI %d en 1080p forcée (au prochain redémarrage)" % (port or 1))
             return
 
 
