@@ -22,7 +22,7 @@ import collections, hashlib, io, json, math, os, re, shutil, socket, struct, sub
 import urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.10.2"
+VERSION = "1.11.0"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -2934,7 +2934,7 @@ class TvInstaller:
         if sh(["systemctl", "is-enabled", "tvlibre-tv.service"]) != "enabled":
             subprocess.run(["systemctl", "enable", "tvlibre-tv.service"], capture_output=True, timeout=60)
             self.note("lancement au démarrage activé")
-        playing = time.time() < Sessions.remote_busy_until
+        playing = time.time() < Sessions.remote_busy_until or AIRPLAY_RX.active    # (AirPlay : écran prêté)
         if (start or changed) and not playing:
             subprocess.run(["systemctl", "restart", "tvlibre-tv.service"], capture_output=True, timeout=60)
             self.note("interface télé (re)lancée")
@@ -3000,6 +3000,106 @@ class TvInstaller:
 
 
 TV_INSTALL = TvInstaller()
+
+
+# ---------------------------------------------------------------- récepteur AirPlay (UxPlay)
+# Le Pi apparaît comme « TV Libre » dans la liste AirPlay de l'iPhone (recopie d'écran, son). Un seul affichage
+# à la fois : dès qu'un iPhone se connecte, l'app télé s'arrête et rend l'écran ; elle revient 5 s après la fin.
+
+AIRPLAY_APT = ["uxplay", "gstreamer1.0-plugins-base", "gstreamer1.0-plugins-good", "gstreamer1.0-plugins-bad",
+               "gstreamer1.0-libav", "gstreamer1.0-alsa"]
+AIRPLAY_UNIT = "/etc/systemd/system/tvlibre-airplay.service"
+
+
+class AirPlayReceiver:
+    def __init__(self):
+        self.state = "pas encore installé"
+        self.active = False
+
+    def describe(self):
+        return {"etat": self.state, "session": self.active}
+
+    def _unit(self):
+        _card, port = TvInstaller.hdmi_port()
+        port = port or 1
+        conn = ""
+        try:
+            cid = open("/sys/class/drm/%s-HDMI-A-%d/connector_id" % (_card, port)).read().strip()
+            conn = " connector-id=%s" % cid
+        except OSError:
+            pass
+        return """[Unit]
+Description=TV Libre : récepteur AirPlay (UxPlay)
+After=network-online.target avahi-daemon.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/uxplay -n "TV Libre" -nh -fs -vs "kmssink driver-name=vc4%s" -as "alsasink device=hdmi:CARD=vc4hdmi%d,DEV=0"
+Restart=always
+RestartSec=5
+Nice=-5
+
+[Install]
+WantedBy=multi-user.target
+""" % (conn, port - 1)
+
+    def ensure(self):
+        if not shutil.which("uxplay"):
+            self.state = "installation"
+            subprocess.run(["apt-get", "install", "-y", "--no-install-recommends"] + AIRPLAY_APT,
+                           capture_output=True, timeout=1800)
+            if not shutil.which("uxplay"):
+                self.state = "uxplay introuvable dans les paquets"
+                return False
+        unit = self._unit()
+        cur = open(AIRPLAY_UNIT).read() if os.path.exists(AIRPLAY_UNIT) else None
+        if cur != unit:
+            with open(AIRPLAY_UNIT, "w") as f:
+                f.write(unit)
+            subprocess.run(["systemctl", "daemon-reload"], capture_output=True, timeout=60)
+            subprocess.run(["systemctl", "enable", "tvlibre-airplay.service"], capture_output=True, timeout=60)
+            subprocess.run(["systemctl", "restart", "tvlibre-airplay.service"], capture_output=True, timeout=60)
+            log("AirPlay : récepteur « TV Libre » (re)lancé")
+        self.state = "prêt"
+        return True
+
+    def _connected(self):
+        # Connexion établie vers le port AirPlay de UxPlay (7000) : un iPhone est en train d'envoyer
+        out = sh(["ss", "-Htn", "state", "established", "( sport = :7000 )"], timeout=5)
+        return bool(out.strip())
+
+    def loop(self):
+        time.sleep(90)                     # après l'installation de l'app télé
+        try:
+            ok = self.ensure()
+        except Exception as e:
+            self.state = "échec : %s" % str(e)[:100]
+            ok = False
+        if not ok:
+            return
+        quiet_since = None
+        while True:
+            time.sleep(1)
+            try:
+                on = self._connected()
+            except Exception:
+                continue
+            if on and not self.active:
+                self.active = True
+                quiet_since = None
+                log("AirPlay : iPhone connecté, l'app télé rend l'écran")
+                subprocess.run(["systemctl", "stop", "tvlibre-tv.service"], capture_output=True, timeout=60)
+            elif not on and self.active:
+                quiet_since = quiet_since or time.time()
+                if time.time() - quiet_since > 5:
+                    self.active = False
+                    log("AirPlay : fin, retour de l'app télé")
+                    subprocess.run(["systemctl", "start", "tvlibre-tv.service"], capture_output=True, timeout=60)
+            elif on:
+                quiet_since = None
+
+
+AIRPLAY_RX = AirPlayReceiver()
 
 
 # ---------------------------------------------------------------- grille pour VLC sur l'Apple TV (sans câble HDMI)
@@ -3294,7 +3394,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.js({"error": WG.error or "WireGuard pas encore prêt"}, 503)
                 return self.js({"config": WG.client_config(), **WG.describe()})
             if u.path == "/tv/install":
-                return self.js(TV_INSTALL.describe())
+                return self.js(dict(TV_INSTALL.describe(), airplay=AIRPLAY_RX.describe()))
             if u.path == "/tv/log":
                 ip = self.client_address[0]
                 if not (ip.startswith("192.168.") or ip.startswith("172.") or (ip.startswith("10.") and not ip.startswith("10.66."))):
@@ -3691,6 +3791,7 @@ def main():
     threading.Thread(target=WG.loop, daemon=True).start()
     threading.Thread(target=updater, daemon=True).start()
     threading.Thread(target=TV_INSTALL.loop, daemon=True).start()
+    threading.Thread(target=AIRPLAY_RX.loop, daemon=True).start()
     srv = Server(("0.0.0.0", PORT), Handler)
     log("TV Libre relais %s sur le port %d" % (VERSION, PORT))
     srv.serve_forever()
