@@ -191,7 +191,8 @@ class Catalog(QObject):
             rows.setdefault(str(v.get("category_id")), []).append({
                 "id": str(v.get("stream_id")), "name": v.get("name") or "", "poster": v.get("stream_icon") or "",
                 "ext": v.get("container_extension") or "mp4", "kind": "movie", "added": int(v.get("added") or 0)})
-        recent = sorted(sum(rows.values(), []), key=lambda m: -m["added"])[:40]
+        self._all_movies = sum(rows.values(), [])
+        recent = sorted(self._all_movies, key=lambda m: -m["added"])[:40]
         self._movie_rows = [{"title": "Ajoutés récemment", "items": recent}] + [
             {"title": vcats.get(k, "Films"), "items": v[:40]} for k, v in list(rows.items())[:12]]
         scats = {str(c["category_id"]): c.get("category_name") for c in (self.xt.api("get_series_categories") or [])}
@@ -200,6 +201,7 @@ class Catalog(QObject):
         for s in series:
             srows.setdefault(str(s.get("category_id")), []).append({
                 "id": str(s.get("series_id")), "name": s.get("name") or "", "poster": s.get("cover") or "", "kind": "series"})
+        self._all_series = sum(srows.values(), [])
         self._series_rows = [{"title": scats.get(k, "Séries"), "items": v[:40]} for k, v in list(srows.items())[:12]]
 
     def _load_fallback(self):
@@ -309,6 +311,36 @@ class Catalog(QObject):
     @Property("QVariantList", notify=changed)
     def seriesRows(self):
         return self._series_rows
+
+    # -- recherche (texte tapé sur le téléphone) --
+    @Slot(str)
+    def search(self, q):
+        words = [w for w in lineup.fold(q or "").split() if w]
+        def hit(name):
+            n = lineup.fold(name or "")
+            return all(w in n for w in words)
+        rows = []
+        if words:
+            chans = []
+            for blk in self._groups:
+                for c in self._channels.get(blk["id"], []):
+                    if hit(c.get("name")) and c.get("streams"):
+                        st = c["streams"][0]
+                        chans.append({"kind": "live", "id": st.get("id"), "url": st.get("url") or "", "name": c["name"],
+                                      "poster": c.get("logo") or "", "streams": c["streams"]})
+            mv = [m for m in getattr(self, "_all_movies", []) if hit(m["name"])][:60]
+            se = [x for x in getattr(self, "_all_series", []) if hit(x["name"])][:60]
+            for title, items in (("Chaînes", chans[:40]), ("Films", mv), ("Séries", se)):
+                if items:
+                    rows.append({"title": "%s · « %s »" % (title, q), "items": items})
+            if not rows:
+                rows = [{"title": "Aucun résultat pour « %s »" % q, "items": []}]
+        self._search_rows = rows
+        self.changed.emit()
+
+    @Property("QVariantList", notify=changed)
+    def searchRows(self):
+        return getattr(self, "_search_rows", [])
 
     @Slot(str, result="QVariantMap")
     def epg(self, sid):
@@ -1019,6 +1051,7 @@ class Remote(QObject):
     key = Signal(str)
     reload = Signal()
     playRequest = Signal("QVariantMap")
+    searchRequest = Signal(str)
     stopRequest = Signal()
 
 
@@ -1052,6 +1085,9 @@ def serve_remote(remote, player, port=8091):
                     player.mpv.volume = max(0, min(130, v))
                     player.mpv.mute = False
                 return self.reply(200, {"ok": True, "volume": player.mpv.volume, "muet": player.mpv.mute})
+            if u.path == "/search":
+                remote.searchRequest.emit(q.get("q", "")[:80])
+                return self.reply(200, {"ok": True})
             if u.path == "/key" and q.get("k") == "signal":
                 PROBE.mark("iPhone")
                 return self.reply(200, {"ok": True})

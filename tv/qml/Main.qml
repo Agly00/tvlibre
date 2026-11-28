@@ -44,7 +44,8 @@ Window {
     readonly property real guideSpan: 3 * 3600
     property int guideTick: 0
     property string toast: ""
-    readonly property var rows: page === 1 ? catalog.movieRows : page === 2 ? catalog.seriesRows : []
+    property bool searchActive: false
+    readonly property var rows: searchActive ? catalog.searchRows : page === 1 ? catalog.movieRows : page === 2 ? catalog.seriesRows : []
 
     Connections {
         target: catalog
@@ -68,6 +69,13 @@ Window {
             }
         }
         function onStopRequest() { player.stop(); mode = "menu" }
+        // Recherche tapée sur le téléphone : résultats (chaînes, films, séries) à la place des rangées
+        function onSearchRequest(q) {
+            catalog.search(q)
+            searchActive = q.length > 0
+            if (player.playing && player.item.kind !== "live") player.stop()
+            mode = "menu"; page = 1; rowIndex = 0; area = searchActive ? "rows" : "rail"
+        }
     }
 
     // Reprendre l'émission en cours à son début (replay du serveur)
@@ -184,10 +192,12 @@ Window {
             else if (k === "down") rowIndex = Math.min(rows.length - 1, rowIndex + 1)
             else if (k === "ok") {
                 var it = r.items[col(rowIndex)]
+                if (!it) return
                 if (it.kind === "series") { openSeries = it; seriesEpisodes = catalog.episodes(it.id); epIndex = 0; area = "episodes" }
+                else if (it.kind === "live") { player.play(it); mode = "live"; showBanner() }
                 else { player.play(it); mode = "vod"; showBanner() }
             }
-            else if (k === "back") area = "rail"
+            else if (k === "back") { if (searchActive) { searchActive = false; rowIndex = 0 } else area = "rail" }
         }
     }
 
