@@ -23,7 +23,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from PySide6.QtCore import QObject, Property, QTimer, QUrl, Signal, Slot
+from PySide6.QtCore import QObject, Property, Qt, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QGuiApplication
 
 import lineup
@@ -544,6 +544,10 @@ class Probe:
 
     def __init__(self):
         self.player = None
+        self.renders = 0                      # compteur d'images dessinées (incrémenté par le rendu vidéo)
+        self._r0 = (time.time(), 0)
+        self._cpu0 = None
+        self._jerky = 0
         self.lock = threading.Lock()
         self.s = None                         # lecture en cours
         self.ring = collections.deque(maxlen=60)   # 2 min d'échantillons
@@ -660,8 +664,10 @@ class Probe:
         return d
 
     def _get(self, m, name):
+        # (m["…"] lit une OPTION de mpv, pas une propriété : time-pos, video-params… restaient vides, d'où une sonde
+        #  aveugle — aucune image notée, « démarrage lent » partout. Les propriétés se lisent en attribut.)
         try:
-            return m[name]
+            return getattr(m, name.replace("-", "_"))
         except Exception:
             return None
 
@@ -700,7 +706,26 @@ class Probe:
         vbr = self._get(m, "video-bitrate")
         fps = self._get(m, "estimated-vf-fps")
         w, h = vp.get("w"), vp.get("h")
+        # fluidité : images dessinées par seconde, comparées à la cadence de la vidéo
+        t0, r0 = self._r0
+        drawn = (self.renders - r0) / max(0.5, now - t0)
+        self._r0 = (now, self.renders)
+        vfps = self._get(m, "container-fps") or fps
+        mistimed = self._get(m, "mistimed-frame-count") or 0
+        delayed = self._get(m, "vo-delayed-frame-count") or 0
+        # charge du processeur par l'app (%)
+        cpu = None
+        try:
+            st = open("/proc/self/stat").read().split(")")[-1].split()
+            ticks = int(st[11]) + int(st[12])
+            if self._cpu0:
+                cpu = round(100.0 * (ticks - self._cpu0[1]) / os.sysconf("SC_CLK_TCK") / max(0.5, now - self._cpu0[0]))
+            self._cpu0 = (now, ticks)
+        except Exception:
+            pass
         smp = {"pos": round(pos, 1) if pos is not None else None, "attente": buffering, "pause": paused,
+               "affiche_ips": round(drawn, 1), "video_ips": round(vfps, 1) if vfps else None, "cpu": cpu,
+               "decalees": mistimed, "retardees": delayed,
                "reserve_s": round(cache, 1) if cache is not None else None, "def": "%sx%s" % (w, h) if w else None,
                "debit_kbps": int(vbr / 1000) if vbr else None, "ips": round(fps, 1) if fps else None,
                "pertes": drops, "temp": sysd.get("temp"), "wifi": sysd.get("wifi_signal_dbm"), "vpn": sysd.get("vpn")}
@@ -744,6 +769,16 @@ class Probe:
                 s["frozen_since"] = None
             if pos is not None:
                 s["last_pos"] = pos
+            # saccades d'affichage : moins de 85 % des images de la vidéo réellement dessinées, 3 mesures de suite (6 s)
+            if s["first"] and vfps and not paused and not buffering and pos is not None:
+                if drawn < 0.85 * vfps:
+                    self._jerky += 1
+                    if self._jerky == 3:
+                        s["flags"]["saccades"] += 1
+                        self.write("saccades", name=s["name"], affiche_ips=round(drawn, 1), video_ips=round(vfps, 1),
+                                   cpu=cpu, hwdec=s["hwdec"], decalees=mistimed, retardees=delayed, temp=sysd.get("temp"))
+                else:
+                    self._jerky = 0
             # saccades : images perdues par minute
             if s["drops0"] is None:
                 s["drops0"] = (now, drops)
@@ -1074,6 +1109,13 @@ def register_video_item():
                 self.ctx.update_cb = self.item.frameReady.emit       # appelé hors du fil de l'interface
             fbo = self.framebufferObject()
             self.ctx.render(flip_y=False, opengl_fbo={"w": fbo.width(), "h": fbo.height(), "fbo": fbo.handle()})
+            PROBE.renders += 1                       # images réellement dessinées (mesure de fluidité)
+            win = self.item.window()
+            if win is not None and not getattr(self, "_swap_hooked", False):
+                # mpv cadence ses images sur les vrais rafraîchissements de l'écran (sans ça : saccades)
+                self._swap_hooked = True
+                ctx = self.ctx
+                win.frameSwapped.connect(lambda: ctx.report_swap(), Qt.DirectConnection)
 
     class Video(QQuickFramebufferObject):
         frameReady = Signal()
