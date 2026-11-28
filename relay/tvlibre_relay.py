@@ -22,7 +22,7 @@ import collections, hashlib, io, json, math, os, re, shutil, socket, struct, sub
 import urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.12.0"
+VERSION = "1.12.1"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -3334,8 +3334,18 @@ class Handler(BaseHTTPRequestHandler):
                 if act == "restart":
                     subprocess.run(["systemctl", "restart", "tvlibre-tv.service"], capture_output=True, timeout=60)
                     return self.js({"ok": True})
-                if act == "on" and sh(["systemctl", "is-active", "tvlibre-tv.service"]) != "active":
-                    subprocess.run(["systemctl", "start", "tvlibre-tv.service"], capture_output=True, timeout=60)
+                if act == "on":
+                    if sh(["systemctl", "is-active", "tvlibre-tv.service"]) != "active":
+                        subprocess.run(["systemctl", "start", "tvlibre-tv.service"], capture_output=True, timeout=60)
+                    else:
+                        # Déjà allumée (pas en veille) : « Allumer » sert de « Relancer »
+                        try:
+                            st = json.loads(urllib.request.urlopen("http://127.0.0.1:8091/state", timeout=3).read() or b"{}")
+                        except Exception:
+                            st = {}
+                        if st and not st.get("standby"):
+                            subprocess.run(["systemctl", "restart", "tvlibre-tv.service"], capture_output=True, timeout=60)
+                            log("télé relancée depuis la télécommande")
                 if act in ("on", "off"):
                     for _ in range(20):
                         try:
