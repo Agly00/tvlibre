@@ -873,6 +873,18 @@ class Probe:
 PROBE = Probe()
 
 
+def screen_hz():
+    """Fréquence de la sortie HDMI choisie par le relais (/etc/tvlibre/eglfs.json, « 1920x1080@50 »)"""
+    try:
+        for o in json.load(open("/etc/tvlibre/eglfs.json")).get("outputs", []):
+            m = re.search(r"@(\d+)", o.get("mode", ""))
+            if m:
+                return int(m.group(1))
+    except Exception:
+        pass
+    return 60
+
+
 def hdmi_audio_device():
     """Son par la prise HDMI où la télé est branchée (sinon ALSA envoie vers la prise casque du Raspberry).
     Prise HDMI-A-1 → carte vc4hdmi0, HDMI-A-2 → vc4hdmi1 ; la télé est celle qui a des données EDID."""
@@ -912,6 +924,9 @@ class Player(QObject):
             import mpv
             self.mpv = mpv.MPV(
                 vo="libmpv", audio_device=hdmi_audio_device(),
+                # Vidéo calée sur les rafraîchissements de l'écran (50 Hz), le son légèrement ajusté : calée sur
+                # l'horloge du son HDMI (qui avance par à-coups), mpv sautait des images (18 affichées sur 25)
+                video_sync="display-resample", display_fps_override=screen_hz(),
                 # Circuits vidéo du Raspberry sans recopie (l'image décodée passe directement à l'affichage) : en mode
                 # copie, chaque image 1080p transitait par le processeur et la télé n'en affichait que 17,5 sur 25.
                 # Les « Export failed » qui avaient fait passer en copie venaient en fait de la fuite de fichiers de
