@@ -472,7 +472,9 @@ class Player(QObject):
             import mpv
             self.mpv = mpv.MPV(
                 vo="libmpv", audio_device=hdmi_audio_device(),
-                hwdec="drm,drm-copy,v4l2m2m-copy,auto-safe",       # circuits vidéo du Raspberry
+                # Circuits vidéo du Raspberry, en mode « copie » : le partage direct des images avec l'affichage
+                # (hwdec=drm) faisait échouer Mesa en boucle (« Export failed ») puis planter l'app (vu le 28/11)
+                hwdec="drm-copy,v4l2m2m-copy,auto-copy-safe",
                 cache="yes", demuxer_max_bytes="150MiB", demuxer_readahead_secs="30",
                 network_timeout="20", user_agent=UA,
                 slang="fr,fre,fra", alang="fr,fre,fra",
