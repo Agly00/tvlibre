@@ -21,6 +21,7 @@ Window {
 
     // ---------------------------------------------------------------- état
     property string mode: "menu"            // menu | live | vod
+    onModeChanged: if (mode === "menu") remote.backToMenus()
     property int page: 0                    // 0 Direct, 1 Films, 2 Séries, 3 Enregistrés
     property string area: "rail"            // rail | groups | grid | rows | episodes
     property int groupIndex: 0
@@ -120,6 +121,11 @@ Window {
 
     function handle(k) {
         if (remote.standby) return                    // veille : réveil seulement depuis le téléphone
+        if (remote.updateReady) {                     // mise à jour proposée : OK maintenant, Retour plus tard
+            if (k === "ok" || k === "play") remote.applyUpdate()
+            else if (k === "back" || k === "menu") remote.laterUpdate()
+            return
+        }
         if (mode === "live") return liveKey(k)
         if (mode === "vod") return vodKey(k)
         menuKey(k)
@@ -734,6 +740,19 @@ Window {
         Text { id: noticeLabel; anchors.centerIn: parent; text: noticeText; color: "white"; font.pixelSize: 28 }
     }
     Timer { id: noticeTimer; interval: 4000; onTriggered: noticeText = "" }
+
+    // Mise à jour prête (le relais ne relance jamais l'app pendant une lecture)
+    Rectangle {
+        z: 990; visible: remote.updateReady && !remote.standby
+        anchors.centerIn: parent; width: 1000; height: 300; radius: 24
+        color: "#f0202028"; border.color: accent; border.width: 3
+        Column {
+            anchors.centerIn: parent; spacing: 22
+            Text { anchors.horizontalCenter: parent.horizontalCenter; text: "Mise à jour prête"; color: fg; font.pixelSize: 44; font.weight: Font.Bold }
+            Text { anchors.horizontalCenter: parent.horizontalCenter; text: "OK : installer maintenant (l'image revient en 10 secondes)"; color: fg; font.pixelSize: 28 }
+            Text { anchors.horizontalCenter: parent.horizontalCenter; text: "Retour : plus tard"; color: dim; font.pixelSize: 28 }
+        }
+    }
 
     // Veille : écran noir par-dessus tout (le téléviseur est aussi mis en veille par HDMI)
     Rectangle {

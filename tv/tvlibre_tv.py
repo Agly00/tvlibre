@@ -1453,10 +1453,71 @@ class Remote(QObject):
     # par HDMI-CEC ; le téléphone a alors la priorité. Réveil : téléviseur rallumé sur cette entrée.
     STANDBY_FILE = os.path.join(DATA, "veille")
 
+    updateChanged = Signal()
+    VERSION_FILE = os.path.join(HERE, ".version")          # écrit par le relais après chaque copie de l'app
+
     def __init__(self):
         super().__init__()
         self._standby = os.path.exists(self.STANDBY_FILE)
         self.awake_since = 0.0 if self._standby else time.time()
+        self.version = self._disk_version()
+        self._update_ready = False
+        self._later_until = 0.0
+        self.player = None
+        t = QTimer(self)
+        t.timeout.connect(self._check_update)
+        t.start(30000)
+        self._upd_timer = t
+
+    def _disk_version(self):
+        try:
+            return open(self.VERSION_FILE).read().strip()
+        except OSError:
+            return ""
+
+    def _check_update(self):
+        """Nouvelle version copiée par le relais (qui ne relance jamais l'app pendant une lecture) : en veille, on
+        l'applique aussitôt ; sinon on la propose à l'écran (OK : maintenant, Retour : plus tard, redemandé 30 min après
+        ou au retour aux menus)."""
+        v = self._disk_version()
+        if not v or v == self.version:
+            return
+        if self._standby:
+            print("mise à jour appliquée en veille (%s → %s)" % (self.version, v), flush=True)
+            self.applyUpdate()
+            return
+        ready = time.time() >= self._later_until
+        if ready != self._update_ready:
+            self._update_ready = ready
+            self.updateChanged.emit()
+
+    @Property(bool, notify=updateChanged)
+    def updateReady(self):
+        return self._update_ready
+
+    @Slot()
+    def applyUpdate(self):
+        PROBE.write("mise à jour", de=self.version, vers=self._disk_version())
+        try:
+            if self.player is not None:
+                self.player.stop()
+        except Exception:
+            pass
+        sys.stdout.flush()
+        os._exit(0)            # systemd relance l'app (nouvelle version) en quelques secondes
+
+    @Slot()
+    def laterUpdate(self):
+        self._later_until = time.time() + 1800
+        self._update_ready = False
+        self.updateChanged.emit()
+
+    @Slot()
+    def backToMenus(self):
+        """Retour aux menus : bon moment pour reproposer une mise à jour mise de côté"""
+        if self._later_until and self._disk_version() not in ("", self.version):
+            self._later_until = 0.0
+            self._check_update()
 
     @Property(bool, notify=standbyChanged)
     def standby(self):
@@ -1551,7 +1612,8 @@ def serve_remote(remote, player, port=8091):
                 it = player._item or {}
                 return self.reply(200, {"playing": player._playing, "name": it.get("name"), "kind": it.get("kind"),
                                         "since": getattr(player, "since", 0), "standby": remote.standby,
-                                        "awake_since": remote.awake_since})
+                                        "awake_since": remote.awake_since, "version": remote.version,
+                                        "mise_a_jour_prete": remote._disk_version() not in ("", remote.version)})
             if u.path == "/power":
                 remote.set_standby(q.get("on") == "0")
                 return self.reply(200, {"ok": True, "standby": remote.standby})
@@ -1604,6 +1666,7 @@ def main():
     catalog = Catalog(xt, demo=args.demo, fallback=cfg.get("fallback", []) if not args.demo else ())
     player = Player(xt, demo=args.demo)
     remote = Remote()
+    remote.player = player
     remote.reload.connect(catalog.reapply)
     if not args.shot:
         serve_remote(remote, player)
