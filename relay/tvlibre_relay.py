@@ -22,7 +22,7 @@ import collections, hashlib, io, json, math, os, re, shutil, socket, struct, sub
 import urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.12.2"
+VERSION = "1.12.3"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -2970,7 +2970,9 @@ class TvInstaller:
     def write_eglfs(self):
         card, port = self.hdmi_port()
         port = port or 1
-        outs = [{"name": "HDMI%d" % n, "mode": "1920x1080" if n == port else "off"} for n in (1, 2)]
+        # 1080p à 50 Hz : les chaînes européennes sont en 25/50 images/s ; à 60 Hz, une image sur deux restait
+        # affichée 3 rafraîchissements au lieu de 2 (saccades visibles, 18 images affichées sur 25)
+        outs = [{"name": "HDMI%d" % n, "mode": "1920x1080@50" if n == port else "off"} for n in (1, 2)]
         cfg = {"device": "/dev/dri/%s" % card, "hwcursor": False, "outputs": outs}
         txt = json.dumps(cfg, indent=1)
         p = "/etc/tvlibre/eglfs.json"
@@ -2989,7 +2991,7 @@ class TvInstaller:
             if not os.path.exists(p):
                 continue
             line = open(p).read().strip()
-            want = "video=HDMI-A-%d:1920x1080@60D" % (port or 1)
+            want = "video=HDMI-A-%d:1920x1080@50D" % (port or 1)
             if want in line.split() or (port is None and "video=HDMI-A-" in line):
                 return
             if not os.path.exists(p + ".avant-tvlibre"):
