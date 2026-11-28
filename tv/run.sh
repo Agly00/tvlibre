@@ -12,6 +12,12 @@ if [ "$MODE" != "eglfs" ] && command -v cage >/dev/null && command -v seatd-laun
   export XDG_RUNTIME_DIR=/run/tvlibre-tv
   export WLR_LIBINPUT_NO_DEVICES=1
   # -d : sans décorations ; -s : changement de console permis (dépannage)
+  # Accès à l'écran et au clavier : par le service seatd du système s'il tourne (le paquet seatd l'installe et
+  # l'active ; seatd-launch refuse alors de démarrer le sien), sinon par un seatd lancé pour l'occasion
+  if [ -S /run/seatd.sock ] || systemctl is-active -q seatd 2>/dev/null; then
+    export LIBSEAT_BACKEND=seatd
+    exec cage -d -s -- $APP
+  fi
   exec seatd-launch -- cage -d -s -- $APP
 fi
 echo "affichage : Qt directement sur l'écran (eglfs)"

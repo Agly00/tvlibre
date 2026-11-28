@@ -22,7 +22,7 @@ import collections, hashlib, io, json, math, os, re, shutil, socket, struct, sub
 import urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.13.0"
+VERSION = "1.13.1"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -2706,8 +2706,8 @@ TV_APT = ["libmpv2", "python3-venv", "cec-utils", "v4l-utils", "libegl1", "libgl
 
 TV_UNIT = """[Unit]
 Description=TV Libre sur la télé (HDMI)
-After=network-online.target tvlibre-relay.service systemd-user-sessions.service
-Wants=network-online.target
+After=network-online.target tvlibre-relay.service systemd-user-sessions.service seatd.service
+Wants=network-online.target seatd.service
 # L'écran est à l'app : pas d'invite de connexion sur la console de la télé
 Conflicts=getty@tty1.service
 
