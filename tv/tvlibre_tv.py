@@ -434,6 +434,331 @@ class Catalog(QObject):
 
 # ---------------------------------------------------------------- lecture (mpv)
 
+# ---------------------------------------------------------------- sonde (un mois et plus)
+# Note tout ce qui se passe pendant une lecture : délai avant l'image, attentes et coupures, image figée,
+# saccades, définition et débit, décodeur, reprise de lecture, erreurs, flux changé ; et la santé du Raspberry
+# (température, ralentissement, Wi-Fi, VPN). « Signaler » (iPhone) fige les 2 dernières minutes avec le contexte.
+# Rapport : http://tvlibre.local:8091/sonde/rapport  (aucun identifiant IPTV dedans)
+
+import collections
+import datetime
+import statistics
+import subprocess
+
+SONDE = os.path.join(DATA, "sonde")
+KEEP_DAYS = 45
+
+
+def _sh(cmd, timeout=5):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout.strip()
+    except Exception:
+        return ""
+
+
+def _mask(u):
+    return re.sub(r"/(live|movie|series|timeshift)/[^/]+/[^/]+/", r"/\1/***/***/", u or "")
+
+
+class Probe:
+    STEP = 2.0
+
+    def __init__(self):
+        self.player = None
+        self.lock = threading.Lock()
+        self.s = None                         # lecture en cours
+        self.ring = collections.deque(maxlen=60)   # 2 min d'échantillons
+        self.sys = {}
+        self._sys_at = 0
+        os.makedirs(SONDE, exist_ok=True)
+        self._purge()
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    # -- écriture --
+    def write(self, _ev, **kw):
+        rec = {"t": round(time.time(), 1), "ev": _ev}
+        rec.update(kw)
+        try:
+            day = datetime.date.today().isoformat()
+            with open(os.path.join(SONDE, day + ".jsonl"), "a") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except Exception:
+            pass
+
+    def _purge(self):
+        lim = time.time() - KEEP_DAYS * 86400
+        for n in os.listdir(SONDE):
+            p = os.path.join(SONDE, n)
+            try:
+                if os.path.getmtime(p) < lim:
+                    os.remove(p)
+            except OSError:
+                pass
+
+    # -- cycle de vie d'une lecture --
+    def begin(self, it, start, url):
+        with self.lock:
+            if self.s:
+                self._end_locked("autre lecture")
+            self.s = {"kind": it.get("kind"), "name": it.get("name") or it.get("title"), "id": str(it.get("id")),
+                      "ext": it.get("ext"), "url": _mask(url), "t0": time.time(), "start": start, "first": None,
+                      "stall_since": None, "stalls": [], "frozen_since": None, "frozen": 0, "drops0": None,
+                      "flags": collections.Counter(), "low_since": None, "last_pos": None, "last_pos_t": time.time(),
+                      "w": None, "h": None, "codec": None, "hwdec": None, "streams_tried": 1}
+        self.write("ouverture", kind=it.get("kind"), name=self.s["name"], url=self.s["url"], ext=it.get("ext"),
+                   reprise=round(start, 1) if start else 0)
+
+    def event(self, _ev, **kw):
+        with self.lock:
+            s = self.s
+            if s and _ev == "flux suivant":
+                s["streams_tried"] += 1
+        self.write(_ev, name=(s or {}).get("name"), **kw)
+
+    def end(self, reason):
+        with self.lock:
+            self._end_locked(reason)
+
+    def _end_locked(self, reason):
+        s, self.s = self.s, None
+        if not s:
+            return
+        if s["stall_since"]:
+            s["stalls"].append(time.time() - s["stall_since"])
+        self.write("fin", name=s["name"], kind=s["kind"], raison=reason, duree=round(time.time() - s["t0"]),
+                   image_apres=round(s["first"] - s["t0"], 1) if s["first"] else None,
+                   attentes=len(s["stalls"]), attente_totale=round(sum(s["stalls"]), 1), fige_s=round(s["frozen"]),
+                   definition="%sx%s" % (s["w"], s["h"]) if s["w"] else None, codec=s["codec"], hwdec=s["hwdec"],
+                   flux_essayes=s["streams_tried"], drapeaux=dict(s["flags"]))
+
+    def mark(self, origin="iPhone"):
+        """« Signaler » : ce que voyait l'utilisateur, avec les 2 dernières minutes"""
+        with self.lock:
+            s = dict(self.s or {})
+            ring = list(self.ring)
+        self.write("signalé", origine=origin, name=s.get("name"), kind=s.get("kind"), url=s.get("url"),
+                   en_lecture_depuis=round(time.time() - s["t0"]) if s.get("t0") else None,
+                   systeme=self.sys, echantillons=ring)
+
+    # -- mesures --
+    def _system(self):
+        now = time.time()
+        if now - self._sys_at < 60:
+            return self.sys
+        self._sys_at = now
+        d = {}
+        try:
+            d["temp"] = round(int(open("/sys/class/thermal/thermal_zone0/temp").read()) / 1000, 1)
+        except Exception:
+            pass
+        thr = _sh(["vcgencmd", "get_throttled"])
+        if "=" in thr:
+            d["ralenti"] = thr.split("=")[1]
+        try:
+            for line in open("/proc/net/wireless").read().splitlines()[2:]:
+                parts = line.split()
+                d["wifi_qualite"] = float(parts[2].rstrip("."))
+                d["wifi_signal_dbm"] = float(parts[3].rstrip("."))
+        except Exception:
+            pass
+        try:
+            d["charge"] = os.getloadavg()[0]
+        except Exception:
+            pass
+        try:
+            st = fetch_json(RELAY + "/status", timeout=4) or {}
+            v = st.get("vpn") or {}
+            d["vpn"] = bool(v.get("connected"))
+            if v.get("server"):
+                d["vpn_serveur"] = v.get("server")
+        except Exception:
+            d["vpn"] = None
+        if self.sys.get("vpn") and d.get("vpn") is False:
+            self.write("vpn coupé")
+        if d.get("ralenti") not in (None, "0x0") and d.get("ralenti") != self.sys.get("ralenti"):
+            self.write("raspberry ralenti", code=d.get("ralenti"), temp=d.get("temp"))
+        self.sys = d
+        return d
+
+    def _get(self, m, name):
+        try:
+            return m[name]
+        except Exception:
+            return None
+
+    def _loop(self):
+        last_sample_write = 0
+        last_purge = time.time()
+        while True:
+            time.sleep(self.STEP)
+            try:
+                self._tick()
+                if time.time() - last_sample_write > 30 and self.s:
+                    last_sample_write = time.time()
+                    if self.ring:
+                        self.write("mesure", **self.ring[-1])
+                if time.time() - last_purge > 86400:
+                    last_purge = time.time()
+                    self._purge()
+            except Exception as e:
+                self.write("erreur sonde", detail=str(e)[:200])
+
+    def _tick(self):
+        sysd = self._system()
+        p = self.player
+        m = p.mpv if p else None
+        with self.lock:
+            s = self.s
+        if not s or m is None:
+            return
+        now = time.time()
+        pos = self._get(m, "time-pos")
+        vp = self._get(m, "video-params") or {}
+        buffering = bool(self._get(m, "paused-for-cache"))
+        paused = bool(self._get(m, "pause"))
+        cache = self._get(m, "demuxer-cache-duration")
+        drops = (self._get(m, "frame-drop-count") or 0) + (self._get(m, "decoder-frame-drop-count") or 0)
+        vbr = self._get(m, "video-bitrate")
+        fps = self._get(m, "estimated-vf-fps")
+        w, h = vp.get("w"), vp.get("h")
+        smp = {"pos": round(pos, 1) if pos is not None else None, "attente": buffering, "pause": paused,
+               "reserve_s": round(cache, 1) if cache is not None else None, "def": "%sx%s" % (w, h) if w else None,
+               "debit_kbps": int(vbr / 1000) if vbr else None, "ips": round(fps, 1) if fps else None,
+               "pertes": drops, "temp": sysd.get("temp"), "wifi": sysd.get("wifi_signal_dbm"), "vpn": sysd.get("vpn")}
+        self.ring.append(smp)
+        with self.lock:
+            if self.s is not s:
+                return
+            if w and not s["w"]:
+                s["w"], s["h"] = w, h
+                s["codec"] = self._get(m, "video-codec")
+                s["hwdec"] = self._get(m, "hwdec-current")
+            # première image
+            if s["first"] is None and pos is not None and w:
+                s["first"] = now
+                self.write("image", name=s["name"], apres_s=round(now - s["t0"], 1), definition="%sx%s" % (w, h),
+                           codec=s["codec"], hwdec=s["hwdec"])
+                if s["start"] and abs((pos or 0) - s["start"]) > 15:
+                    s["flags"]["reprise ratée"] += 1
+                    self.write("reprise ratée", name=s["name"], demandee=round(s["start"]), obtenue=round(pos or 0))
+            if s["first"] is None and now - s["t0"] > 20 and not s["flags"]["démarrage lent"]:
+                s["flags"]["démarrage lent"] += 1
+                self.write("démarrage lent", name=s["name"], attente_s=round(now - s["t0"]))
+            # attentes (réserve vide)
+            if buffering and not s["stall_since"] and s["first"]:
+                s["stall_since"] = now
+            elif not buffering and s["stall_since"]:
+                d = now - s["stall_since"]
+                s["stalls"].append(d)
+                s["stall_since"] = None
+                self.write("attente", name=s["name"], duree_s=round(d, 1), reserve_s=smp["reserve_s"])
+            # image figée : la position n'avance plus sans pause ni attente annoncée
+            if pos is not None and s["last_pos"] is not None and abs(pos - s["last_pos"]) < 0.05 and not paused and not buffering:
+                if s["frozen_since"] is None:
+                    s["frozen_since"] = now
+            elif s["frozen_since"] is not None:
+                d = now - s["frozen_since"]
+                if d > 4:
+                    s["frozen"] += d
+                    s["flags"]["image figée"] += 1
+                    self.write("image figée", name=s["name"], duree_s=round(d, 1))
+                s["frozen_since"] = None
+            if pos is not None:
+                s["last_pos"] = pos
+            # saccades : images perdues par minute
+            if s["drops0"] is None:
+                s["drops0"] = (now, drops)
+            elif now - s["drops0"][0] >= 60:
+                rate = drops - s["drops0"][1]
+                if rate > 30:
+                    s["flags"]["saccades"] += 1
+                    self.write("saccades", name=s["name"], pertes_par_min=rate, hwdec=s["hwdec"], temp=sysd.get("temp"))
+                s["drops0"] = (now, drops)
+            # image de mauvaise qualité (direct) : basse définition ou débit trop faible pendant 20 s
+            low = None
+            if s["first"] and h:
+                if h < 700:
+                    low = "basse définition (%sp)" % h
+                elif vbr and h >= 700 and vbr < 1_200_000:
+                    low = "débit faible (%d kb/s en %sp)" % (vbr / 1000, h)
+            if low:
+                s["low_since"] = s["low_since"] or now
+                if now - s["low_since"] > 20:
+                    s["low_since"] = None
+                    s["flags"]["qualité faible"] += 1
+                    self.write("qualité faible", name=s["name"], detail=low)
+                    if s["kind"] == "live" and p is not None:
+                        p.qualityLow.emit()           # flux suivant de la chaîne, s'il y en a un
+            else:
+                s["low_since"] = None
+
+    # -- rapport --
+    def report(self, days=31):
+        lines, recs = [], []
+        since = time.time() - days * 86400
+        for n in sorted(os.listdir(SONDE)):
+            try:
+                for l in open(os.path.join(SONDE, n)):
+                    r = json.loads(l)
+                    if r.get("t", 0) >= since:
+                        recs.append(r)
+            except Exception:
+                continue
+        ends = [r for r in recs if r["ev"] == "fin"]
+        imgs = [r["apres_s"] for r in recs if r["ev"] == "image"]
+        evc = collections.Counter(r["ev"] for r in recs)
+        lines.append("RAPPORT DE LA SONDE TV LIBRE (Raspberry) : %d jours, du %s au %s" % (
+            days, datetime.date.fromtimestamp(since).isoformat(), datetime.date.today().isoformat()))
+        lines.append("lectures : %d | image après (s) : médiane %s, 90e centile %s, max %s" % (
+            len(ends), round(statistics.median(imgs), 1) if imgs else "-",
+            round(sorted(imgs)[int(len(imgs) * 0.9)], 1) if imgs else "-", round(max(imgs), 1) if imgs else "-"))
+        lines.append("évènements : " + ", ".join("%s %d" % (k, v) for k, v in evc.most_common() if k not in ("mesure",)))
+        per = collections.defaultdict(collections.Counter)
+        for r in recs:
+            if r["ev"] in ("attente", "image figée", "saccades", "qualité faible", "démarrage lent", "reprise ratée",
+                           "erreur", "flux suivant", "signalé"):
+                per[r.get("name") or "?"][r["ev"]] += 1
+        lines.append("\nPAR CHAÎNE / TITRE (problèmes)")
+        for name, c in sorted(per.items(), key=lambda x: -sum(x[1].values()))[:40]:
+            lines.append("  %-30s %s" % (name[:30], ", ".join("%s %d" % kv for kv in c.most_common())))
+        lines.append("\nSIGNALEMENTS (ce que tu as vu)")
+        for r in [r for r in recs if r["ev"] == "signalé"]:
+            ring = r.get("echantillons") or []
+            att = sum(1 for x in ring if x.get("attente"))
+            res = [x.get("reserve_s") for x in ring if x.get("reserve_s") is not None]
+            lines.append("  %s  %s (%s) : %d/%d mesures en attente, réserve min %s s, déf %s, débit %s kb/s, pertes %s, "
+                         "temp %s, wifi %s dBm, vpn %s" % (
+                datetime.datetime.fromtimestamp(r["t"]).strftime("%d/%m %H:%M"), r.get("name"), r.get("kind"), att,
+                len(ring), min(res) if res else "-", (ring[-1] if ring else {}).get("def"),
+                (ring[-1] if ring else {}).get("debit_kbps"), (ring[-1] if ring else {}).get("pertes"),
+                (r.get("systeme") or {}).get("temp"), (r.get("systeme") or {}).get("wifi_signal_dbm"),
+                (r.get("systeme") or {}).get("vpn")))
+        lines.append("\nERREURS")
+        for r in [r for r in recs if r["ev"] in ("erreur", "erreur sonde")][-30:]:
+            lines.append("  %s  %s : %s" % (datetime.datetime.fromtimestamp(r["t"]).strftime("%d/%m %H:%M"),
+                                            r.get("name"), r.get("detail")))
+        temps = [r.get("temp") for r in recs if r["ev"] == "mesure" and r.get("temp")]
+        lines.append("\nRASPBERRY : température max %s °C, ralentissements %d, coupures VPN %d" % (
+            max(temps) if temps else "-", evc["raspberry ralenti"], evc["vpn coupé"]))
+        lines.append("\nDÉTAIL BRUT : http://tvlibre.local:8091/sonde/brut (jsonl)")
+        return "\n".join(lines) + "\n"
+
+    def raw(self, days=31):
+        out = []
+        since = time.time() - days * 86400
+        for n in sorted(os.listdir(SONDE)):
+            try:
+                for l in open(os.path.join(SONDE, n)):
+                    if json.loads(l).get("t", 0) >= since:
+                        out.append(l)
+            except Exception:
+                continue
+        return "".join(out)
+
+
+PROBE = Probe()
+
+
 def hdmi_audio_device():
     """Son par la prise HDMI où la télé est branchée (sinon ALSA envoie vers la prise casque du Raspberry).
     Prise HDMI-A-1 → carte vc4hdmi0, HDMI-A-2 → vc4hdmi1 ; la télé est celle qui a des données EDID."""
@@ -455,6 +780,7 @@ def hdmi_audio_device():
 
 class Player(QObject):
     streamFailed = Signal()
+    qualityLow = Signal()
     """Une seule lecture à la fois : le compte n'accepte qu'une connexion. Le relais est prévenu (/busy) pour que
     ses téléchargements de fond se mettent en pause pendant qu'on regarde."""
     changed = Signal()
@@ -497,8 +823,11 @@ class Player(QObject):
                 except Exception:
                     reason = None
                 if str(reason).lower().endswith("error") or reason == 4:
+                    PROBE.event("erreur", detail="fin de lecture : %s" % reason)
                     self.streamFailed.emit()          # (fil de mpv : relayé au fil de l'interface)
         self.streamFailed.connect(self._next_stream)
+        self.qualityLow.connect(self._next_stream)
+        PROBE.player = self
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._on_tick)
         self._timer.start(1000)
@@ -548,6 +877,7 @@ class Player(QObject):
             if w and 60 < w.get("pos", 0) < w.get("dur", 1) * 0.95:
                 start = w["pos"] - 5
         url = self._url(it)
+        PROBE.begin(it, start, url or "")
         if url and self.mpv:
             self.mpv.play(url) if not start else self.mpv.loadfile(url, start="%.1f" % start)
             self.mpv.pause = False
@@ -571,11 +901,13 @@ class Player(QObject):
         if it.get("kind") == "live" and tried < len(st):
             it["_tried"] = tried + 1
             it["id"], it["url"] = st[tried]["id"], st[tried]["url"]
+            PROBE.event("flux suivant", essai=tried + 1, sur=len(st))
             if self.mpv:
                 self.mpv.play(it["url"] or self.xt.live_url(it["id"]))
 
     @Slot()
     def stop(self):
+        PROBE.end("arrêt")
         if self.mpv:
             self.mpv.command("stop")
         self._playing = False
@@ -706,6 +1038,34 @@ def serve_remote(remote, player, port=8091):
         def do_GET(self):
             u = urllib.parse.urlparse(self.path)
             q = dict(urllib.parse.parse_qsl(u.query))
+            if u.path == "/key" and q.get("k") in ("volup", "voldown", "mute") and player.mpv:
+                k = q["k"]
+                if k == "mute":
+                    player.mpv.mute = not player.mpv.mute
+                else:
+                    v = float(player.mpv.volume or 100) + (5 if k == "volup" else -5)
+                    player.mpv.volume = max(0, min(130, v))
+                    player.mpv.mute = False
+                return self.reply(200, {"ok": True, "volume": player.mpv.volume, "muet": player.mpv.mute})
+            if u.path == "/key" and q.get("k") == "signal":
+                PROBE.mark("iPhone")
+                return self.reply(200, {"ok": True})
+            if u.path == "/sonde/rapport":
+                body = PROBE.report(int(q.get("jours", "31") or 31)).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if u.path == "/sonde/brut":
+                body = PROBE.raw(int(q.get("jours", "31") or 31)).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-ndjson")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if u.path == "/key" and q.get("k") in ("up", "down", "left", "right", "ok", "back", "play", "menu"):
                 remote.key.emit(q["k"])
                 return self.reply(200, {"ok": True})
