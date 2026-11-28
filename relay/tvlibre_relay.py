@@ -22,7 +22,7 @@ import collections, hashlib, io, json, math, os, re, shutil, socket, struct, sub
 import urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.12.1"
+VERSION = "1.12.2"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -2711,7 +2711,9 @@ Environment=QT_QPA_PLATFORM=eglfs
 Environment=QT_QPA_EGLFS_INTEGRATION=eglfs_kms
 Environment=QT_QPA_EGLFS_KMS_CONFIG=/etc/tvlibre/eglfs.json
 Environment=QT_QPA_EGLFS_HIDECURSOR=1
-Environment=QT_QPA_EGLFS_KMS_ATOMIC=1
+# Atomique coupé : en mode atomique, chaque image affichée laissait un « sync_file » ouvert (fuite d'environ
+# 17 fichiers par seconde en lecture, « MESA: Export failed » puis plantage à la limite, vu le 28/11)
+Environment=QT_QPA_EGLFS_KMS_ATOMIC=0
 Environment=QT_QPA_EGLFS_ALWAYS_SET_MODE=1
 Environment=HOME=/root
 # La télécommande de la télé (HDMI-CEC) : le Raspberry se déclare lecteur, la télé lui transmet les touches
@@ -2724,6 +2726,8 @@ Nice=-5
 CPUWeight=400
 IOWeight=400
 MemoryMax=2500M
+# Filet de sécurité si une autre fuite de fichiers apparaît : des heures au lieu d'une minute avant la limite
+LimitNOFILE=1048576
 
 [Install]
 WantedBy=multi-user.target
