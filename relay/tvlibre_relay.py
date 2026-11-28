@@ -22,7 +22,7 @@ import collections, hashlib, io, json, math, os, re, shutil, socket, struct, sub
 import urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.10.1"
+VERSION = "1.10.2"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -2954,7 +2954,9 @@ class TvInstaller:
                     continue
                 card = card or m.group(1)
                 try:
-                    edid = os.path.getsize(os.path.join("/sys/class/drm", d, "edid"))
+                    # (fichier de sysfs : sa taille annoncée est 0, il faut le lire)
+                    with open(os.path.join("/sys/class/drm", d, "edid"), "rb") as f:
+                        edid = len(f.read())
                 except OSError:
                     edid = 0
                 if edid > 0 and found is None:
