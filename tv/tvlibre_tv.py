@@ -912,9 +912,11 @@ class Player(QObject):
             import mpv
             self.mpv = mpv.MPV(
                 vo="libmpv", audio_device=hdmi_audio_device(),
-                # Circuits vidéo du Raspberry, en mode « copie » : le partage direct des images avec l'affichage
-                # (hwdec=drm) faisait échouer Mesa en boucle (« Export failed ») puis planter l'app (vu le 28/11)
-                hwdec="drm-copy,v4l2m2m-copy,auto-copy-safe",
+                # Circuits vidéo du Raspberry sans recopie (l'image décodée passe directement à l'affichage) : en mode
+                # copie, chaque image 1080p transitait par le processeur et la télé n'en affichait que 17,5 sur 25.
+                # Les « Export failed » qui avaient fait passer en copie venaient en fait de la fuite de fichiers de
+                # l'affichage atomique (corrigée au relais 1.12.2). Copie gardée en repli.
+                hwdec="drm,v4l2m2m,drm-copy,v4l2m2m-copy,auto-safe",
                 cache="yes", demuxer_max_bytes="150MiB", demuxer_readahead_secs="30",
                 network_timeout="20", user_agent=UA,
                 slang="fr,fre,fra", alang="fr,fre,fra",
