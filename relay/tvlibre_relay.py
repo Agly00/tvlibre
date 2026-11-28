@@ -22,7 +22,7 @@ import collections, hashlib, io, json, math, os, re, shutil, socket, struct, sub
 import urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.9.0"
+VERSION = "1.9.1"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -2822,7 +2822,17 @@ class TvInstaller:
             raise RuntimeError("dossier tv/ introuvable dans le dépôt")
         digest = hashlib.sha256(b"".join(k.encode() + b"\0" + files[k] for k in sorted(files))).hexdigest()[:12]
         deps_ok = self._read_marker("deps") == TV_DEPS_VERSION and os.path.exists(TV_DIR + "/venv/bin/python")
-        if not force and deps_ok and self._read_marker("version") == digest:
+        def on_disk_ok():
+            # Fichiers réellement présents et identiques (une coupure de courant pendant la copie peut les laisser vides)
+            for rel, b in files.items():
+                try:
+                    with open(os.path.join(TV_DIR, rel), "rb") as f:
+                        if f.read() != b:
+                            return False
+                except OSError:
+                    return False
+            return True
+        if not force and deps_ok and self._read_marker("version") == digest and on_disk_ok():
             self.installed = digest
             self.ensure_service(start=False)
             self.step = "à jour (%s)" % digest
@@ -2837,6 +2847,8 @@ class TvInstaller:
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             with open(dst, "wb") as f:
                 f.write(b)
+                f.flush()
+                os.fsync(f.fileno())
         for rel in list(files) + ["qml"]:
             top = rel.split("/")[0]
             src, dst = os.path.join(new, top), os.path.join(TV_DIR, top)
@@ -2848,8 +2860,11 @@ class TvInstaller:
                 os.remove(dst)
             shutil.move(src, dst)
         shutil.rmtree(new, ignore_errors=True)
+        os.sync()                                   # tout est sur la carte avant de noter la version
         with open(TV_DIR + "/.version", "w") as f:
             f.write(digest)
+            f.flush()
+            os.fsync(f.fileno())
         self.installed = digest
         self.note("interface télé copiée (%s)" % digest)
         self.ensure_service(start=True)
