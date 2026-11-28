@@ -30,6 +30,12 @@ Window {
     property var liveList: []
     property int liveIndex: 0
     property bool bannerVisible: true
+    // Fiche film : synopsis, Lire / Télécharger
+    property var detailItem: null
+    property var detailInfo: ({})
+    property int detailBtn: 0
+    property string noticeText: ""
+    function openMovie(it) { detailItem = it; detailInfo = ({}); detailBtn = 0; area = "detail"; catalog.requestInfo(it.id) }
     property var openSeries: null
     property var seriesEpisodes: []
     property int epIndex: 0
@@ -49,6 +55,8 @@ Window {
 
     Connections {
         target: catalog
+        function onInfoReady(id, info) { if (detailItem && detailItem.id === id) detailInfo = info }
+        function onNotice(t) { noticeText = t; noticeTimer.restart() }
         function onChanged() { groupChannels = catalog.channels(groupIndex) }
         function onEpgReady(sid) { epgTick++ }
         function onGuideReady(sid) { guideTick++ }
@@ -150,6 +158,16 @@ Window {
     }
 
     function menuKey(k) {
+        if (area === "detail") {
+            if (k === "left") detailBtn = 0
+            else if (k === "right") detailBtn = 1
+            else if (k === "ok" || k === "play") {
+                if (detailBtn === 0) { var it = detailItem; area = "rows"; detailItem = null; player.play(it); mode = "vod"; showBanner() }
+                else catalog.download(detailItem)
+            }
+            else if (k === "back") { area = "rows"; detailItem = null }
+            return
+        }
         if (area === "episodes") {
             if (k === "up") epIndex = Math.max(0, epIndex - 1)
             else if (k === "down") epIndex = Math.min(seriesEpisodes.length - 1, epIndex + 1)
@@ -195,6 +213,7 @@ Window {
                 if (!it) return
                 if (it.kind === "series") { openSeries = it; seriesEpisodes = catalog.episodes(it.id); epIndex = 0; area = "episodes" }
                 else if (it.kind === "live") { player.play(it); mode = "live"; showBanner() }
+                else if (it.kind === "movie") openMovie(it)
                 else { player.play(it); mode = "vod"; showBanner() }
             }
             else if (k === "back") area = "rail"
@@ -663,6 +682,57 @@ Window {
         id: gridDemo; interval: 800
         onTriggered: { if (groupChannels.length) { gridIndex = 2; playLive(groupChannels, 2) } }
     }
+
+    // Fiche film
+    Rectangle {
+        anchors.fill: parent; color: "#f00c0c10"; z: 900
+        visible: area === "detail" && detailItem !== null && mode === "menu"
+        Row {
+            anchors.fill: parent; anchors.margins: 90; spacing: 60
+            Image {
+                width: 420; height: 630; fillMode: Image.PreserveAspectCrop; asynchronous: true
+                source: detailInfo.cover || (detailItem ? detailItem.poster || "" : "")
+            }
+            Column {
+                width: parent.width - 480; spacing: 24
+                Text { width: parent.width; text: detailItem ? detailItem.name : ""; color: "white"; font.pixelSize: 52; font.weight: Font.Bold; wrapMode: Text.WordWrap }
+                Text {
+                    width: parent.width; color: "#aaa"; font.pixelSize: 26
+                    text: [detailInfo.year, detailInfo.genre, detailInfo.duration, detailInfo.rating ? "★ " + detailInfo.rating : ""].filter(function(x){ return x }).join("  ·  ")
+                }
+                Text {
+                    width: parent.width; color: "#ddd"; font.pixelSize: 28; wrapMode: Text.WordWrap; maximumLineCount: 9; elide: Text.ElideRight
+                    text: detailInfo.plot === undefined ? "Chargement du résumé…" : (detailInfo.plot || "Pas de résumé sur le serveur pour ce film.")
+                }
+                Text {
+                    width: parent.width; color: "#888"; font.pixelSize: 22; wrapMode: Text.WordWrap; maximumLineCount: 2; elide: Text.ElideRight
+                    visible: !!(detailInfo.director || detailInfo.cast)
+                    text: (detailInfo.director ? "Réalisation : " + detailInfo.director + "   " : "") + (detailInfo.cast ? "Avec : " + detailInfo.cast : "")
+                }
+                Row {
+                    spacing: 30
+                    Repeater {
+                        model: ["▶  Lire", "⬇  Télécharger"]
+                        Rectangle {
+                            width: 300; height: 80; radius: 16
+                            color: detailBtn === index ? "white" : "#2c2c33"
+                            Text { anchors.centerIn: parent; text: modelData; font.pixelSize: 30; font.weight: Font.DemiBold
+                                   color: detailBtn === index ? "#111" : "white" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Message court (téléchargement ajouté…)
+    Rectangle {
+        z: 950; visible: noticeText !== ""; radius: 14; color: "#e0202028"
+        anchors.horizontalCenter: parent.horizontalCenter; anchors.bottom: parent.bottom; anchors.bottomMargin: 80
+        width: noticeLabel.implicitWidth + 60; height: 70
+        Text { id: noticeLabel; anchors.centerIn: parent; text: noticeText; color: "white"; font.pixelSize: 28 }
+    }
+    Timer { id: noticeTimer; interval: 4000; onTriggered: noticeText = "" }
 
     // Veille : écran noir par-dessus tout (le téléviseur est aussi mis en veille par HDMI)
     Rectangle {

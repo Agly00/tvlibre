@@ -18,6 +18,7 @@ import re
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -137,6 +138,52 @@ class Catalog(QObject):
     changed = Signal()
     epgReady = Signal(str)
     status = Signal(str)
+    infoReady = Signal(str, "QVariantMap")      # fiche d'un film (synopsis…), demandée à l'ouverture de la fiche
+    notice = Signal(str)                        # message court à l'écran (téléchargement ajouté…)
+
+    @Slot(str)
+    def requestInfo(self, vid):
+        cache = self.__dict__.setdefault("_infos", {})
+        if vid in cache:
+            self.infoReady.emit(vid, cache[vid])
+            return
+
+        def work():
+            d = {}
+            try:
+                if self.xt:
+                    r = self.xt.api("get_vod_info", vod_id=vid) or {}
+                    i = r.get("info") or {}
+                    rel = str(i.get("releasedate") or i.get("release_date") or "")
+                    d = {"plot": i.get("plot") or i.get("description") or "", "year": rel[:4] or str(i.get("year") or ""),
+                         "genre": i.get("genre") or "", "duration": i.get("duration") or "",
+                         "rating": str(i.get("rating") or ""), "director": i.get("director") or "",
+                         "cast": i.get("cast") or i.get("actors") or "",
+                         "cover": i.get("cover_big") or i.get("movie_image") or ""}
+            except Exception as e:
+                d = {"plot": "", "error": str(e)[:80]}
+            cache[vid] = d
+            self.infoReady.emit(vid, d)
+        threading.Thread(target=work, daemon=True).start()
+
+    @Slot("QVariantMap")
+    def download(self, it):
+        """Télécharger sur la clé du Pi (le relais s'en charge, en pause pendant les lectures)"""
+        def work():
+            try:
+                url = self.xt.movie_url(it["id"], it.get("ext")) if it.get("kind") == "movie" else self.xt.episode_url(it["id"], it.get("ext"))
+                q = urllib.parse.urlencode({"kind": "film", "u": url, "ext": it.get("ext") or "mkv", "title": it.get("name") or "Film"})
+                fetch_json(RELAY + "/rec/add?" + q, timeout=40)
+                self.notice.emit("Ajouté aux téléchargements (clé du Pi)")
+            except urllib.error.HTTPError as e:
+                try:
+                    msg = json.loads(e.read().decode() or "{}").get("error") or str(e)
+                except Exception:
+                    msg = str(e)
+                self.notice.emit("Téléchargement impossible : " + msg[:90])
+            except Exception as e:
+                self.notice.emit("Téléchargement impossible : " + str(e)[:90])
+        threading.Thread(target=work, daemon=True).start()
 
     def __init__(self, xt, demo=False, fallback=()):
         super().__init__()
