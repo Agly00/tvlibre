@@ -15,6 +15,7 @@ import json
 import os
 import random
 import re
+import socket
 import sys
 import threading
 import time
@@ -545,9 +546,11 @@ class Probe:
     def __init__(self):
         self.player = None
         self.renders = 0                      # compteur d'images dessinées (incrémenté par le rendu vidéo)
-        self._r0 = (time.time(), 0)
+        self._r0 = (time.time(), 0, 0, 0, 0)
+        self._fd_alarm = {}
         self._cpu0 = None
         self._jerky = 0
+        self._fds = {}
         self.lock = threading.Lock()
         self.s = None                         # lecture en cours
         self.ring = collections.deque(maxlen=60)   # 2 min d'échantillons
@@ -688,10 +691,36 @@ class Probe:
             except Exception as e:
                 self.write("erreur sonde", detail=str(e)[:200])
 
+    def _fd_watch(self, p):
+        """Fichiers ouverts de l'app, de mpv et du gestionnaire d'écran : une fuite (cause des plantages et saccades
+        du 28-29/11) est notée dès 400, puis à chaque doublement"""
+        procs = {"app": os.getpid()}
+        if p is not None and getattr(p, "external", False) and getattr(p.mpv, "proc", None):
+            procs["mpv"] = p.mpv.pid
+            procs["ecran"] = os.getppid()
+        out = {}
+        for k, pid in procs.items():
+            try:
+                fds = os.listdir("/proc/%d/fd" % pid)
+            except OSError:
+                continue
+            out[k] = len(fds)
+            if len(fds) >= self._fd_alarm.get(k, 400):
+                self._fd_alarm[k] = len(fds) * 2
+                kinds = collections.Counter()
+                for f in fds:
+                    try:
+                        kinds[re.sub(r"\d+", "N", os.readlink("/proc/%d/fd/%s" % (pid, f)))] += 1
+                    except OSError:
+                        pass
+                self.write("fuite de fichiers", processus=k, ouverts=len(fds), types=dict(kinds.most_common(4)))
+        self._fds = out
+
     def _tick(self):
         sysd = self._system()
         p = self.player
         m = p.mpv if p else None
+        self._fd_watch(p)
         with self.lock:
             s = self.s
         if not s or m is None:
@@ -707,12 +736,20 @@ class Probe:
         fps = self._get(m, "estimated-vf-fps")
         w, h = vp.get("w"), vp.get("h")
         # fluidité : images dessinées par seconde, comparées à la cadence de la vidéo
-        t0, r0 = self._r0
-        drawn = (self.renders - r0) / max(0.5, now - t0)
-        self._r0 = (now, self.renders)
         vfps = self._get(m, "container-fps") or fps
         mistimed = self._get(m, "mistimed-frame-count") or 0
         delayed = self._get(m, "vo-delayed-frame-count") or 0
+        vo_drops = self._get(m, "frame-drop-count") or 0
+        t0, r0, vd0, mt0, dl0 = self._r0
+        dt = max(0.5, now - t0)
+        self._r0 = (now, self.renders, vo_drops, mistimed, delayed)
+        if getattr(p, "external", False):
+            # mpv à part : images affichées = cadence de la vidéo moins les images jetées par l'affichage
+            drawn = max(0.0, vfps - max(0, vo_drops - vd0) / dt) if vfps else 0.0
+        else:
+            drawn = (self.renders - r0) / dt
+        mist_rate = max(0, mistimed - mt0) / dt          # images affichées au mauvais moment, par seconde
+        del_rate = max(0, delayed - dl0) / dt            # images en retard sur l'écran, par seconde
         # charge du processeur par l'app (%)
         cpu = None
         try:
@@ -725,7 +762,8 @@ class Probe:
             pass
         smp = {"pos": round(pos, 1) if pos is not None else None, "attente": buffering, "pause": paused,
                "affiche_ips": round(drawn, 1), "video_ips": round(vfps, 1) if vfps else None, "cpu": cpu,
-               "decalees": mistimed, "retardees": delayed,
+               "decalees": mistimed, "retardees": delayed, "decalees_s": round(mist_rate, 1),
+               "retardees_s": round(del_rate, 1), "fichiers": self._fds,
                "reserve_s": round(cache, 1) if cache is not None else None, "def": "%sx%s" % (w, h) if w else None,
                "debit_kbps": int(vbr / 1000) if vbr else None, "ips": round(fps, 1) if fps else None,
                "pertes": drops, "temp": sysd.get("temp"), "wifi": sysd.get("wifi_signal_dbm"), "vpn": sysd.get("vpn")}
@@ -771,12 +809,14 @@ class Probe:
                 s["last_pos"] = pos
             # saccades d'affichage : moins de 85 % des images de la vidéo réellement dessinées, 3 mesures de suite (6 s)
             if s["first"] and vfps and not paused and not buffering and pos is not None:
-                if drawn < 0.85 * vfps:
+                # (trois indices, chacun suffit : images manquantes, images au mauvais moment, images en retard)
+                if drawn < 0.85 * vfps or mist_rate > 2 or del_rate > 1:
                     self._jerky += 1
                     if self._jerky == 3:
                         s["flags"]["saccades"] += 1
                         self.write("saccades", name=s["name"], affiche_ips=round(drawn, 1), video_ips=round(vfps, 1),
-                                   cpu=cpu, hwdec=s["hwdec"], decalees=mistimed, retardees=delayed, temp=sysd.get("temp"))
+                                   cpu=cpu, hwdec=s["hwdec"], decalees=mistimed, retardees=delayed,
+                                   decalees_s=round(mist_rate, 1), retardees_s=round(del_rate, 1), temp=sysd.get("temp"))
                 else:
                     self._jerky = 0
             # saccades : images perdues par minute
@@ -830,7 +870,7 @@ class Probe:
         per = collections.defaultdict(collections.Counter)
         for r in recs:
             if r["ev"] in ("attente", "image figée", "saccades", "qualité faible", "démarrage lent", "reprise ratée",
-                           "erreur", "flux suivant", "signalé"):
+                           "erreur", "flux suivant", "signalé", "reconnexion"):
                 per[r.get("name") or "?"][r["ev"]] += 1
         lines.append("\nPAR CHAÎNE / TITRE (problèmes)")
         for name, c in sorted(per.items(), key=lambda x: -sum(x[1].values()))[:40]:
@@ -904,8 +944,206 @@ def hdmi_audio_device():
     return "auto"
 
 
+# ---------------------------------------------------------------- mpv en processus séparé (affichage par cage)
+
+EXTERNAL_VIDEO = os.environ.get("TVLIBRE_VIDEO") == "processus"
+# Reconnexion au serveur IPTV sans arrêter la lecture (il coupe régulièrement les directs : même principe que
+# l'app iPhone) ; en direct, une fin de flux est traitée comme une coupure.
+LAVF_VOD = "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=4"
+LAVF_LIVE = LAVF_VOD + ",reconnect_at_eof=1"
+
+
+class _EndEv:
+    def __init__(self, reason, error=None):
+        self.data = type("D", (), {"reason": reason, "error": error})()
+
+
+class MpvProc:
+    """mpv lancé à part, dans sa propre fenêtre sous l'interface (cage, gestionnaire d'écran minimal). Pilotage par son
+    canal de commandes (JSON) ; mêmes appels que python-mpv pour le reste de l'app. Raison du changement : mpv dessiné
+    dans Qt branché directement sur l'écran laissait un « sync_file » ouvert par image (4 271 après quelques minutes,
+    vu le 29/11) et l'image saccadait (20 affichées sur 25)."""
+
+    def __init__(self, opts, sock):
+        d = self.__dict__
+        d["_lock"], d["_pending"], d["_rid"] = threading.Lock(), {}, 0
+        d["_obs"], d["_ev"] = {}, collections.defaultdict(list)
+        try:
+            os.unlink(sock)
+        except OSError:
+            pass
+        args = ["mpv"]
+        for k, v in opts.items():
+            k = k.replace("_", "-")
+            args.append("--%s=%s" % (k, ("yes" if v else "no") if isinstance(v, bool) else v))
+        if os.path.exists("/etc/tvlibre/mpv.conf"):          # réglages d'essai sans mise à jour de l'app
+            args.append("--include=/etc/tvlibre/mpv.conf")
+        args.append("--input-ipc-server=" + sock)
+        d["proc"] = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                     text=True, bufsize=1, errors="replace")
+        threading.Thread(target=self._log, daemon=True).start()
+        deadline = time.time() + 20
+        while True:
+            try:
+                c = socket.socket(socket.AF_UNIX)
+                c.connect(sock)
+                break
+            except OSError:
+                if self.proc.poll() is not None or time.time() > deadline:
+                    raise RuntimeError("mpv ne démarre pas")
+                time.sleep(0.1)
+        d["_s"] = c
+        threading.Thread(target=self._read, daemon=True).start()
+        threading.Thread(target=self._watch, daemon=True).start()
+        d["version"] = self.get("mpv-version") or ""
+
+    @property
+    def pid(self):
+        return self.proc.pid
+
+    def _log(self):
+        for line in self.proc.stdout:
+            line = _mask(line.rstrip())
+            print("[mpv]", line, flush=True)
+            if "Will reconnect" in line and time.time() - self.__dict__.get("_last_rc", 0) > 5:
+                self.__dict__["_last_rc"] = time.time()            # (une note toutes les 5 s au plus)
+                PROBE.event("reconnexion", detail=line[-160:])
+
+    def _watch(self):
+        code = self.proc.wait()
+        print("mpv arrêté (code %s) : l'app redémarre" % code, flush=True)
+        PROBE.write("erreur", detail="mpv arrêté (code %s)" % code)
+        time.sleep(0.5)
+        os._exit(1)            # cage se ferme avec l'app, systemd relance le tout (la fenêtre vidéo reste dessous)
+
+    def _read(self):
+        buf = b""
+        while True:
+            try:
+                chunk = self._s.recv(65536)
+            except OSError:
+                return
+            if not chunk:
+                return
+            buf += chunk
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue
+                rid = msg.get("request_id")
+                if rid is not None and "error" in msg and "event" not in msg:
+                    w = self._pending.get(rid)
+                    if w:
+                        w[1] = msg
+                        w[0].set()
+                    continue
+                ev = msg.get("event")
+                try:
+                    if ev == "property-change":
+                        fn = self._obs.get(msg.get("id"))
+                        if fn:
+                            fn(msg.get("name"), msg.get("data"))
+                    elif ev == "end-file":
+                        for fn in self._ev["end-file"]:
+                            fn(_EndEv(msg.get("reason"), msg.get("file_error")))
+                except Exception as e:
+                    print("mpv : rappel en échec :", e, flush=True)
+
+    def _req(self, cmd, timeout=3.0):
+        w = [threading.Event(), None]
+        with self._lock:
+            self.__dict__["_rid"] += 1
+            rid = self._rid
+            self._pending[rid] = w
+            try:
+                self._s.sendall(json.dumps({"command": cmd, "request_id": rid}).encode() + b"\n")
+            except OSError:
+                self._pending.pop(rid, None)
+                return None
+        w[0].wait(timeout)
+        self._pending.pop(rid, None)
+        return w[1]
+
+    def get(self, name):
+        r = self._req(["get_property", name], timeout=1.5)
+        return r.get("data") if r and r.get("error") == "success" else None
+
+    def __getattr__(self, name):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return self.get(name.replace("_", "-"))
+
+    def __setattr__(self, name, value):
+        self._req(["set_property", name.replace("_", "-"), value])
+
+    def command(self, *args):
+        return self._req([str(a) if isinstance(a, float) else a for a in args])
+
+    def play(self, url):
+        self._req(["loadfile", url, "replace"])
+
+    def loadfile(self, url, start=None):
+        if start is None:
+            return self.play(url)
+        opt = "start=%s" % start
+        r = self._req(["loadfile", url, "replace", -1, opt])           # mpv ≥ 0.38
+        if not r or r.get("error") != "success":
+            self._req(["loadfile", url, "replace", opt])
+
+    def seek(self, s, reference="relative", precision="keyframes"):
+        self._req(["seek", s, "%s+%s" % (reference, precision)])
+
+    def property_observer(self, name):
+        def deco(fn):
+            i = len(self._obs) + 1
+            self._obs[i] = fn
+            self._req(["observe_property", i, name])
+            return fn
+        return deco
+
+    def event_callback(self, name):
+        def deco(fn):
+            self._ev[name].append(fn)
+            return fn
+        return deco
+
+
+def wayland_screen():
+    """Sortie HDMI de la télé en 1080p 50 Hz (cage prend sinon le mode préféré de la télé, souvent 60 Hz : saccades
+    sur les chaînes à 25 images/s) ; l'autre prise éteinte. Mêmes choix que le relais (/etc/tvlibre/eglfs.json)."""
+    try:
+        outs = json.load(open("/etc/tvlibre/eglfs.json")).get("outputs", [])
+    except Exception:
+        return
+    outs = sorted(outs, key=lambda o: o.get("mode") == "off")          # la télé d'abord, puis la prise éteinte
+    for o in outs:
+        name = re.sub(r"^HDMI(\d)$", r"HDMI-A-\1", o.get("name", ""))
+        m = re.match(r"(\d+x\d+)@(\d+)", o.get("mode", ""))
+        tries = [["--output", name, "--off"]] if not m else \
+            [["--output", name, "--mode", "%s@%sHz" % (m.group(1), m.group(2))],
+             ["--output", name, "--mode", "%s@%s.000000Hz" % (m.group(1), m.group(2))],
+             ["--output", name, "--custom-mode", "%s@%sHz" % (m.group(1), m.group(2))]]
+        for a in tries:
+            try:
+                r = subprocess.run(["wlr-randr"] + a, capture_output=True, text=True, timeout=10)
+            except Exception as e:
+                print("écran :", a, "→", e, flush=True)
+                break
+            print("écran :", " ".join(a), "→", "ok" if r.returncode == 0 else r.stderr.strip()[:160], flush=True)
+            if r.returncode == 0:
+                break
+    try:
+        cur = subprocess.run(["wlr-randr"], capture_output=True, text=True, timeout=10).stdout
+        print("écran (état) :", " | ".join(l.strip() for l in cur.splitlines() if "current" in l or l[:1] not in " \t"), flush=True)
+    except Exception:
+        pass
+
+
 class Player(QObject):
     streamFailed = Signal()
+    ended = Signal(str)
     qualityLow = Signal()
     """Une seule lecture à la fois : le compte n'accepte qu'une connexion. Le relais est prévenu (/busy) pour que
     ses téléchargements de fond se mettent en pause pendant qu'on regarde."""
@@ -920,23 +1158,40 @@ class Player(QObject):
         self._pos = self._dur = 0.0
         self._paused = False
         self._playing = False
+        self.external = EXTERNAL_VIDEO and not demo
+        self._recon = []
+        self._cur_url = None
         if not demo:
-            import mpv
-            self.mpv = mpv.MPV(
-                vo="libmpv", audio_device=hdmi_audio_device(),
-                # Vidéo calée sur les rafraîchissements de l'écran (50 Hz), le son légèrement ajusté : calée sur
-                # l'horloge du son HDMI (qui avance par à-coups), mpv sautait des images (18 affichées sur 25)
-                video_sync="display-resample", display_fps_override=screen_hz(),
-                # Circuits vidéo du Raspberry sans recopie (l'image décodée passe directement à l'affichage) : en mode
-                # copie, chaque image 1080p transitait par le processeur et la télé n'en affichait que 17,5 sur 25.
-                # Les « Export failed » qui avaient fait passer en copie venaient en fait de la fuite de fichiers de
-                # l'affichage atomique (corrigée au relais 1.12.2). Copie gardée en repli.
+            common = dict(
+                audio_device=hdmi_audio_device(),
+                # Vidéo calée sur les rafraîchissements de l'écran (50 Hz), le son légèrement ajusté
+                video_sync="display-resample",
+                # Circuits vidéo du Raspberry sans recopie ; copie gardée en repli
                 hwdec="drm,v4l2m2m,drm-copy,v4l2m2m-copy,auto-safe",
                 cache="yes", demuxer_max_bytes="150MiB", demuxer_readahead_secs="30",
-                network_timeout="20", user_agent=UA,
+                network_timeout="20", user_agent=UA, stream_lavf_o=LAVF_VOD,
                 slang="fr,fre,fra", alang="fr,fre,fra",
-                keep_open="no", idle="yes", input_default_bindings=False, osc=False,
-                log_handler=lambda lvl, comp, msg: print("[mpv]", comp, msg.strip()) if lvl in ("error", "warn") or "hardware decoding" in msg else None)
+                keep_open="no", idle="yes", input_default_bindings=False, osc=False)
+        if not demo and self.external:
+            # Fenêtre vidéo à part, plein écran, sous l'interface (ouverte avant elle : cage empile les fenêtres)
+            self.mpv = MpvProc(dict(common, vo="gpu", gpu_context="wayland", fullscreen=True, force_window="yes",
+                                    title="TV Libre vidéo", osd_level=0, input_vo_keyboard=False,
+                                    cursor_autohide="always", terminal=True, term_osd="no", term_status_msg="",
+                                    msg_level="all=warn,vd=info,cplayer=warn"),
+                               os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "tvlibre-mpv.sock"))
+            # Attendre que sa fenêtre soit à l'écran : l'interface, ouverte ensuite, passe au-dessus
+            t0 = time.time()
+            while time.time() - t0 < 8 and not self.mpv.get("display-names"):
+                time.sleep(0.2)
+            print("vidéo : mpv à part (%s), pid %s, écran %s après %.1f s" % (
+                self.mpv.version, self.mpv.pid, self.mpv.get("display-names"), time.time() - t0), flush=True)
+        elif not demo:
+            import mpv
+            self.mpv = mpv.MPV(
+                vo="libmpv", display_fps_override=screen_hz(),
+                log_handler=lambda lvl, comp, msg: print("[mpv]", comp, msg.strip()) if lvl in ("error", "warn") or "hardware decoding" in msg else None,
+                **common)
+        if not demo:
             @self.mpv.property_observer("time-pos")
             def _pos(_n, v):
                 self._pos = v or 0.0
@@ -951,11 +1206,15 @@ class Player(QObject):
             def _end(ev):
                 try:
                     reason = ev.data.reason if hasattr(ev, "data") else ev["event"]["reason"]
+                    err = getattr(ev.data, "error", None) if hasattr(ev, "data") else None
                 except Exception:
-                    reason = None
-                if str(reason).lower().endswith("error") or reason == 4:
-                    PROBE.event("erreur", detail="fin de lecture : %s" % reason)
-                    self.streamFailed.emit()          # (fil de mpv : relayé au fil de l'interface)
+                    reason, err = None, None
+                r = str(reason).lower()
+                if r.endswith("error") or reason == 4:
+                    self.ended.emit("erreur%s" % (" : %s" % err if err else ""))   # (fil de mpv : relayé au fil de l'interface)
+                elif r.endswith("eof") or reason == 0:
+                    self.ended.emit("fin du flux")
+        self.ended.connect(self._on_end)
         self.streamFailed.connect(self._next_stream)
         self.qualityLow.connect(self._next_stream)
         PROBE.player = self
@@ -1009,7 +1268,9 @@ class Player(QObject):
                 start = w["pos"] - 5
         url = self._url(it)
         PROBE.begin(it, start, url or "")
+        self._cur_url, self._recon = url, []
         if url and self.mpv:
+            self._lavf(it)
             self.mpv.play(url) if not start else self.mpv.loadfile(url, start="%.1f" % start)
             self.mpv.pause = False
         elif self.demo:
@@ -1024,6 +1285,31 @@ class Player(QObject):
               "logo": ch.get("logo", ""), "hue": ch.get("hue", 0.6)}
         self.play(it)
 
+    def _on_end(self, why):
+        """Fin de lecture inattendue. Direct : le serveur coupe régulièrement la connexion, on se reconnecte au même flux
+        (jusqu'à 3 fois par minute), puis on passe au flux suivant de la chaîne."""
+        it = self._item
+        if not self._playing or not it:
+            return
+        if why.startswith("erreur"):
+            PROBE.event("erreur", detail="fin de lecture : %s" % why)
+        if it.get("kind") == "live" and self.mpv and self._cur_url:
+            now = time.time()
+            self._recon = [t for t in self._recon if now - t < 60]
+            if len(self._recon) < 3:
+                self._recon.append(now)
+                PROBE.event("reconnexion", raison=why, essai=len(self._recon))
+                self.mpv.play(self._cur_url)
+                return
+            self._recon = []
+            self._next_stream()
+        elif why.startswith("erreur"):
+            self._next_stream()
+
+    def _lavf(self, it):
+        if self.mpv and self.external:
+            self.mpv.command("set", "stream-lavf-o", LAVF_LIVE if it.get("kind") == "live" else LAVF_VOD)
+
     def _next_stream(self):
         """Flux en panne : le suivant de la même chaîne (Xtream d'abord, repli ensuite)"""
         it = self._item or {}
@@ -1034,7 +1320,8 @@ class Player(QObject):
             it["id"], it["url"] = st[tried]["id"], st[tried]["url"]
             PROBE.event("flux suivant", essai=tried + 1, sur=len(st))
             if self.mpv:
-                self.mpv.play(it["url"] or self.xt.live_url(it["id"]))
+                self._cur_url = it["url"] or self.xt.live_url(it["id"])
+                self.mpv.play(self._cur_url)
 
     @Slot()
     def stop(self):
@@ -1047,6 +1334,7 @@ class Player(QObject):
             self.mpv.command("stop")
             self.mpv.mute = False
         self._playing = False
+        self._cur_url = None
         self.changed.emit()
 
     @Slot()
@@ -1295,11 +1583,16 @@ def main():
 
     if args.shot:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-    # Rendu dans le fil principal : avec mpv, le rendu en fil séparé pouvait se bloquer (vu en essai)
-    os.environ.setdefault("QSG_RENDER_LOOP", "basic")
+    # Rendu dans le fil principal : avec mpv dans Qt, le rendu en fil séparé pouvait se bloquer (vu en essai)
+    if not EXTERNAL_VIDEO:
+        os.environ.setdefault("QSG_RENDER_LOOP", "basic")
     from PySide6.QtQml import QQmlApplicationEngine
     from PySide6.QtQuick import QQuickWindow, QSGRendererInterface
-    if not args.demo:
+    external = EXTERNAL_VIDEO and not args.demo
+    if external:
+        wayland_screen()                                  # 1080p 50 Hz avant d'ouvrir la vidéo
+        QQuickWindow.setDefaultAlphaBuffer(True)          # interface transparente : la vidéo de mpv se voit dessous
+    elif not args.demo:
         QQuickWindow.setGraphicsApi(QSGRendererInterface.GraphicsApi.OpenGL)   # mpv dessine en OpenGL
     app = QGuiApplication(sys.argv)
     app.setApplicationName("TV Libre")
@@ -1315,7 +1608,7 @@ def main():
     if not args.shot:
         serve_remote(remote, player)
 
-    if not args.demo:
+    if not args.demo and not external:
         Video = register_video_item()
         Video.player = player
 
@@ -1325,6 +1618,7 @@ def main():
     ctx.setContextProperty("player", player)
     ctx.setContextProperty("remote", remote)
     ctx.setContextProperty("demoMode", args.demo)
+    ctx.setContextProperty("externalVideo", external)
     ctx.setContextProperty("startPage", args.page)
     engine.load(QUrl.fromLocalFile(os.path.join(HERE, "qml", "Main.qml")))
     if not engine.rootObjects():

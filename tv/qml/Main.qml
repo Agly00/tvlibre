@@ -8,7 +8,8 @@ Window {
     visible: true
     width: 1920; height: 1080
     visibility: demoMode ? Window.Windowed : Window.FullScreen
-    color: "black"
+    // (vidéo à part sous l'interface : fond transparent, sinon il la cacherait)
+    color: externalVideo ? "transparent" : "black"
     title: "TV Libre"
 
     readonly property color bg: "#0e0e11"
@@ -287,8 +288,8 @@ Window {
         // (toujours affichée : mpv doit avoir sa surface avant la première lecture)
         Loader {
             anchors.fill: parent
-            visible: player.playing || !demoMode
-            sourceComponent: demoMode ? demoFrame : videoFrame
+            visible: (player.playing || !demoMode) && !externalVideo
+            sourceComponent: demoMode ? demoFrame : (externalVideo ? null : videoFrame)
         }
         Component { id: videoFrame; Item { Loader { anchors.fill: parent; source: "Video.qml" } } }
         Component {

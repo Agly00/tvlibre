@@ -22,7 +22,7 @@ import collections, hashlib, io, json, math, os, re, shutil, socket, struct, sub
 import urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.12.4"
+VERSION = "1.13.0"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -2689,7 +2689,7 @@ def updater():
 TV_DIR = "/opt/tvlibre-tv"
 TV_LOG = "/var/log/tvlibre-tv-install.log"
 TV_REPO = "https://codeload.github.com/Agly00/tvlibre/tar.gz/refs/heads/main"
-TV_DEPS_VERSION = "4"           # change → dépendances réinstallées
+TV_DEPS_VERSION = "5"           # change → dépendances réinstallées
 TV_PYSIDE = "PySide6-Essentials"     # pip choisit la plus récente compatible (Bookworm : ≤ 6.7 ; Trixie : 6.8 et plus)
 TV_APT = ["libmpv2", "python3-venv", "cec-utils", "v4l-utils", "libegl1", "libgles2", "libgbm1", "libdrm2",
           "libxkbcommon0", "libfontconfig1", "libfreetype6", "libdbus-1-3", "libglib2.0-0", "libinput10",
@@ -2699,26 +2699,26 @@ TV_APT = ["libmpv2", "python3-venv", "cec-utils", "v4l-utils", "libegl1", "libgl
           # Qt de Debian (les roues pip de PySide6 n'ont pas libQt6EglFsKmsGbmSupport : pas d'image en HDMI sans bureau)
           "qt6-qpa-plugins", "python3-pyside6.qtcore", "python3-pyside6.qtgui", "python3-pyside6.qtqml",
           "python3-pyside6.qtquick", "python3-pyside6.qtopengl", "qml6-module-qtquick", "qml6-module-qtquick-window",
-          "qml6-module-qtqml-workerscript"]
+          "qml6-module-qtqml-workerscript",
+          # Affichage par un gestionnaire d'écran minimal (cage) : mpv à part, en fenêtre sous l'interface (1.13.0 ;
+          # mpv dessiné dans Qt branché sur l'écran laissait un fichier ouvert par image et saccadait)
+          "cage", "seatd", "wlr-randr", "mpv", "qt6-wayland"]
 
 TV_UNIT = """[Unit]
 Description=TV Libre sur la télé (HDMI)
-After=network-online.target tvlibre-relay.service
+After=network-online.target tvlibre-relay.service systemd-user-sessions.service
 Wants=network-online.target
+# L'écran est à l'app : pas d'invite de connexion sur la console de la télé
+Conflicts=getty@tty1.service
 
 [Service]
-Environment=QT_QPA_PLATFORM=eglfs
-Environment=QT_QPA_EGLFS_INTEGRATION=eglfs_kms
-Environment=QT_QPA_EGLFS_KMS_CONFIG=/etc/tvlibre/eglfs.json
-Environment=QT_QPA_EGLFS_HIDECURSOR=1
-# Atomique coupé : en mode atomique, chaque image affichée laissait un « sync_file » ouvert (fuite d'environ
-# 17 fichiers par seconde en lecture, « MESA: Export failed » puis plantage à la limite, vu le 28/11)
-Environment=QT_QPA_EGLFS_KMS_ATOMIC=0
-Environment=QT_QPA_EGLFS_ALWAYS_SET_MODE=1
 Environment=HOME=/root
+RuntimeDirectory=tvlibre-tv
+RuntimeDirectoryMode=0700
 # La télécommande de la télé (HDMI-CEC) : le Raspberry se déclare lecteur, la télé lui transmet les touches
 ExecStartPre=-/bin/sh -c 'for d in /dev/cec*; do /usr/bin/cec-ctl -d "$d" --playback -S >/dev/null; done'
-ExecStart=/opt/tvlibre-tv/venv/bin/python /opt/tvlibre-tv/tvlibre_tv.py
+# run.sh : gestionnaire d'écran (cage) + mpv à part ; ancien affichage direct si /etc/tvlibre/affichage contient eglfs
+ExecStart=/bin/sh /opt/tvlibre-tv/run.sh
 Restart=always
 RestartSec=5
 # Priorité à l'image et au son sur les autres projets du Raspberry ; mémoire bornée
@@ -2726,7 +2726,6 @@ Nice=-5
 CPUWeight=400
 IOWeight=400
 MemoryMax=2500M
-# Filet de sécurité si une autre fuite de fichiers apparaît : des heures au lieu d'une minute avant la limite
 LimitNOFILE=1048576
 
 [Install]
@@ -2916,6 +2915,11 @@ class TvInstaller:
             for l in sh(["ldd", so], timeout=20).splitlines():
                 if "not found" in l:
                     miss.add(l.split()[0])
+        if not glob.glob("/usr/lib/*/qt6/plugins/platforms/libqwayland*.so"):
+            miss.add("greffon wayland de Qt (qt6-wayland)")
+        for exe in ("cage", "seatd-launch", "wlr-randr", "mpv"):
+            if not shutil.which(exe):
+                miss.add(exe + " (sans lui : ancien affichage direct)")
         self.note("bibliothèques manquantes pour l'écran : " + ", ".join(sorted(miss)) if miss else "bibliothèques de l'écran : toutes présentes")
 
     def ensure_service(self, start):
@@ -3117,9 +3121,10 @@ echo "relais : $(curl -s -m 5 http://127.0.0.1:8090/status | grep -o '"version":
 echo "app télé : $(systemctl is-active tvlibre-tv) · relais : $(systemctl is-active tvlibre-relay) · airplay : $(systemctl is-active tvlibre-airplay 2>/dev/null)"
 echo "état télé : $(curl -s -m 3 http://127.0.0.1:8091/state)"
 echo "temp : $(vcgencmd measure_temp 2>/dev/null) · $(vcgencmd get_throttled 2>/dev/null) · charge : $(cut -d' ' -f1-3 /proc/loadavg)"
-P=$(systemctl show -p MainPID --value tvlibre-tv)
-[ "$P" != "0" ] && echo "app télé : pid $P · fichiers ouverts $(ls /proc/$P/fd 2>/dev/null | wc -l) · mémoire $(ps -o rss= -p $P | awk '{printf "%d Mo", $1/1024}') · cpu $(ps -o %cpu= -p $P)%"
-echo "écran : $(tr -d '\n ' < /etc/tvlibre/eglfs.json 2>/dev/null)"
+echo "affichage : $(cat /etc/tvlibre/affichage 2>/dev/null || echo 'cage (mpv à part)') · réglage : $(tr -d '\n ' < /etc/tvlibre/eglfs.json 2>/dev/null)"
+for P in $(cat /sys/fs/cgroup/system.slice/tvlibre-tv.service/cgroup.procs 2>/dev/null); do
+  echo "  $(cat /proc/$P/comm 2>/dev/null) $P : fichiers $(ls /proc/$P/fd 2>/dev/null | wc -l) (dont sync_file $(ls -l /proc/$P/fd 2>/dev/null | grep -c sync_file)) · mémoire $(ps -o rss= -p $P | awk '{printf "%d Mo", $1/1024}') · cpu $(ps -o %cpu= -p $P | tr -d ' ')%"
+done
 for f in /sys/class/drm/card*-HDMI-A-*; do echo "  $(basename $f) : $(cat $f/status) · EDID $(cat $f/edid 2>/dev/null | wc -c) o"; done
 echo "wifi : $(iwgetid -r 2>/dev/null) $(awk 'NR==3{print $4" dBm"}' /proc/net/wireless)"
 echo; echo "--- sonde (rapport) ---"; curl -s -m 10 http://127.0.0.1:8091/sonde/rapport | head -25
@@ -3127,7 +3132,7 @@ echo; echo "--- sonde (dernières mesures) ---"
 curl -s -m 10 http://127.0.0.1:8091/sonde/brut | grep -vE '"ev": "(mesure)"' | tail -8 | cut -c1-400
 curl -s -m 10 http://127.0.0.1:8091/sonde/brut | grep '"ev": "mesure"' | tail -3 | cut -c1-400
 echo; echo "--- app télé (journal, 15 min) ---"
-journalctl -u tvlibre-tv --since "-15 min" --no-pager -o short-iso | grep -v cec-ctl | grep -vE "Export failed|libcuda" | tail -20 | mask
+journalctl -u tvlibre-tv --since "-15 min" --no-pager -o short-iso | grep -v cec-ctl | grep -vE "Export failed|libcuda" | tail -25 | mask
 echo "Export failed (15 min) : $(journalctl -u tvlibre-tv --since '-15 min' --no-pager | grep -c 'Export failed') · plantages : $(journalctl -u tvlibre-tv --since '-15 min' --no-pager | grep -cE 'SEGV|ABRT')"
 echo; echo "--- relais (journal, 15 min) ---"
 journalctl -u tvlibre-relay --since "-15 min" --no-pager -o short-iso | tail -15 | mask
