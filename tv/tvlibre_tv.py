@@ -908,8 +908,13 @@ class Player(QObject):
     @Slot()
     def stop(self):
         PROBE.end("arrêt")
+        it = self._item
+        if it and it.get("kind") in ("movie", "episode") and self._dur > 0 and self._pos > 5:
+            WATCH.save(it["kind"] + ":" + it["id"], {"kind": it["kind"], "item": it, "pos": self._pos, "dur": self._dur, "t": time.time()})
         if self.mpv:
+            self.mpv.mute = True                      # silence immédiat, même si l'arrêt du flux tarde
             self.mpv.command("stop")
+            self.mpv.mute = False
         self._playing = False
         self.changed.emit()
 

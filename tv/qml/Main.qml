@@ -138,7 +138,7 @@ Window {
         else if (k === "right") { player.seekBy(30); showBanner() }
         else if (k === "ok" || k === "play") { player.togglePause(); showBanner() }
         else if (k === "up" || k === "down") showBanner()
-        else if (k === "back" || k === "menu") { mode = "menu"; area = page === 0 ? "rail" : "rows" }
+        else if (k === "back" || k === "menu") { player.stop(); mode = "menu"; area = page === 0 ? "rail" : "rows" }   // film : arrêt net
     }
 
     function menuKey(k) {
