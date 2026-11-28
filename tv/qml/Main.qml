@@ -110,6 +110,7 @@ Window {
     }
 
     function handle(k) {
+        if (remote.standby) return                    // veille : réveil seulement depuis le téléphone
         if (mode === "live") return liveKey(k)
         if (mode === "vod") return vodKey(k)
         menuKey(k)
@@ -661,5 +662,12 @@ Window {
     Timer {
         id: gridDemo; interval: 800
         onTriggered: { if (groupChannels.length) { gridIndex = 2; playLive(groupChannels, 2) } }
+    }
+
+    // Veille : écran noir par-dessus tout (le téléviseur est aussi mis en veille par HDMI)
+    Rectangle {
+        anchors.fill: parent; color: "black"; z: 1000
+        visible: remote.standby
+        Text { anchors.centerIn: parent; text: "TV Libre · veille"; color: "#333"; font.pixelSize: 28 }
     }
 }

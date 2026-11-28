@@ -22,7 +22,7 @@ import collections, hashlib, io, json, math, os, re, shutil, socket, struct, sub
 import urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.11.0"
+VERSION = "1.12.0"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -3326,6 +3326,25 @@ class Handler(BaseHTTPRequestHandler):
         u = urllib.parse.urlparse(self.path)
         q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
         try:
+            if u.path == "/tv/power":
+                # Télécommande du téléphone : allumer (priorité à la télé), veille (priorité au téléphone), relancer
+                if not self.lan():
+                    return self.js({"error": "seulement depuis le réseau de la maison"}, 403)
+                act = q.get("do", "")
+                if act == "restart":
+                    subprocess.run(["systemctl", "restart", "tvlibre-tv.service"], capture_output=True, timeout=60)
+                    return self.js({"ok": True})
+                if act == "on" and sh(["systemctl", "is-active", "tvlibre-tv.service"]) != "active":
+                    subprocess.run(["systemctl", "start", "tvlibre-tv.service"], capture_output=True, timeout=60)
+                if act in ("on", "off"):
+                    for _ in range(20):
+                        try:
+                            r = urllib.request.urlopen("http://127.0.0.1:8091/power?on=%d" % (act == "on"), timeout=3).read()
+                            return self.send(200, r, "application/json")
+                        except Exception:
+                            time.sleep(1)
+                    return self.js({"error": "l'app télé ne répond pas"}, 504)
+                return self.js({"error": "do=on|off|restart"}, 400)
             if u.path == "/tv.m3u":
                 if not self.lan():
                     return self.js({"error": "seulement depuis le réseau de la maison"}, 403)

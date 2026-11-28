@@ -1053,6 +1053,49 @@ class Remote(QObject):
     playRequest = Signal("QVariantMap")
     searchRequest = Signal(str)
     stopRequest = Signal()
+    standbyChanged = Signal()
+
+    # Veille (télécommande du téléphone) : l'app lâche la connexion du compte, écran noir, téléviseur en veille
+    # par HDMI-CEC ; le téléphone a alors la priorité. Réveil : téléviseur rallumé sur cette entrée.
+    STANDBY_FILE = os.path.join(DATA, "veille")
+
+    def __init__(self):
+        super().__init__()
+        self._standby = os.path.exists(self.STANDBY_FILE)
+        self.awake_since = 0.0 if self._standby else time.time()
+
+    @Property(bool, notify=standbyChanged)
+    def standby(self):
+        return self._standby
+
+    @staticmethod
+    def _cec(*args):
+        import glob
+        for d in sorted(glob.glob("/dev/cec*")):
+            threading.Thread(target=_sh, args=(["cec-ctl", "-d", d, "--to", "0"] + list(args),), kwargs={"timeout": 8},
+                             daemon=True).start()
+
+    def set_standby(self, on):
+        if on == self._standby:
+            return
+        self._standby = on
+        try:
+            if on:
+                os.makedirs(DATA, exist_ok=True)
+                open(self.STANDBY_FILE, "w").close()
+            elif os.path.exists(self.STANDBY_FILE):
+                os.remove(self.STANDBY_FILE)
+        except OSError:
+            pass
+        if on:
+            self.stopRequest.emit()
+            self._cec("--standby")
+            PROBE.write("veille")
+        else:
+            self.awake_since = time.time()
+            self._cec("--image-view-on")
+            PROBE.write("réveil")
+        self.standbyChanged.emit()
 
 
 def serve_remote(remote, player, port=8091):
@@ -1113,7 +1156,11 @@ def serve_remote(remote, player, port=8091):
             if u.path == "/state":
                 it = player._item or {}
                 return self.reply(200, {"playing": player._playing, "name": it.get("name"), "kind": it.get("kind"),
-                                        "since": getattr(player, "since", 0)})
+                                        "since": getattr(player, "since", 0), "standby": remote.standby,
+                                        "awake_since": remote.awake_since})
+            if u.path == "/power":
+                remote.set_standby(q.get("on") == "0")
+                return self.reply(200, {"ok": True, "standby": remote.standby})
             if u.path == "/reload":
                 remote.reload.emit()
                 return self.reply(200, {"ok": True})
