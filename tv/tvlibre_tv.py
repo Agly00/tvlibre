@@ -1199,7 +1199,9 @@ def drm_output():
     """Prise HDMI de la télé et mode (mêmes choix que le relais : /etc/tvlibre/eglfs.json)"""
     conn, mode = "HDMI-A-2", "1920x1080@50"
     try:
-        for o in json.load(open("/etc/tvlibre/eglfs.json")).get("outputs", []):
+        cfg = json.load(open("/etc/tvlibre/eglfs.json"))
+        drm_output.device = cfg.get("device") or "/dev/dri/card1"
+        for o in cfg.get("outputs", []):
             if o.get("mode", "off") != "off":
                 conn = re.sub(r"^HDMI(\d)$", r"HDMI-A-\1", o["name"])
                 mode = o["mode"]
@@ -1444,7 +1446,9 @@ class Player(QObject):
             # mpv tient l'écran (DRM) : ses images sont allouées par la sortie HDMI elle-même (mémoire basse), les
             # images du décodeur aussi : aucune recopie impossible, aucun programme intermédiaire (29/11 : cage)
             conn, mode = drm_output()
-            opts = dict(self._common, vo="gpu", gpu_context="drm", drm_connector=conn, drm_mode=mode,
+            # (carte d'affichage explicite : sur le Pi 4, card0 est la puce de calcul sans écran, mpv la prenait)
+            opts = dict(self._common, vo="gpu", gpu_context="drm", drm_device=getattr(drm_output, "device",
+                        "/dev/dri/card1"), drm_connector=conn, drm_mode=mode,
                         profile="fast", force_window="yes", osd_level=0, input_vo_keyboard=False,
                         terminal=True, term_osd="no", term_status_msg="",
                         msg_level="all=warn,vd=info,cplayer=warn")
@@ -1455,7 +1459,7 @@ class Player(QObject):
                         cursor_autohide="always", terminal=True, term_osd="no", term_status_msg="",
                         msg_level="all=warn,vd=info,cplayer=warn")
         if os.environ.get("TVLIBRE_TEST_VO"):            # (essais hors du Pi)
-            for k in ("gpu_context", "drm_connector", "drm_mode", "audio_device", "hwdec"):
+            for k in ("gpu_context", "drm_device", "drm_connector", "drm_mode", "audio_device", "hwdec"):
                 opts.pop(k, None)
             opts["vo"], opts["ao"] = os.environ["TVLIBRE_TEST_VO"], "null"
         self.mpv = MpvProc(opts, os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "tvlibre-mpv.sock"))
