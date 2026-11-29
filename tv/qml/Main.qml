@@ -87,6 +87,7 @@ Window {
         }
         function onStopRequest() { player.stop(); mode = "menu" }
         // Recherche tapée sur le téléphone : résultats (chaînes, films, séries) à la place des rangées
+        function onMireRequest() { player.playTest(); mode = "vod"; showBanner() }
         function onSearchRequest(q) {
             catalog.search(q)
             if (player.playing && player.item.kind !== "live") player.stop()

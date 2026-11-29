@@ -1630,6 +1630,20 @@ class Player(QObject):
                 self.mpv.play(self._cur_url)
 
     @Slot()
+    def playTest(self):
+        """Mire : image animée avec compteur d'images et bip chaque seconde, fabriquées par mpv. Tout arrêt, saut du
+        compteur ou bip manquant vient de la liaison Pi → télé (ni serveur, ni décodeur)."""
+        if not self.mpv:
+            return
+        self._item = {"kind": "vod", "name": "Mire de test", "id": "mire"}
+        self._cur_url = None
+        self._playing = True
+        self.mpv.command("loadfile", "av://lavfi:testsrc2=s=1280x720:r=25", "replace", -1,
+                         "audio-files-append=av://lavfi:sine=f=440:b=4")
+        PROBE.event("mire")
+        self.changed.emit()
+
+    @Slot()
     def stop(self):
         PROBE.end("arrêt")
         it = self._item
@@ -1752,6 +1766,7 @@ class Remote(QObject):
     reload = Signal()
     playRequest = Signal("QVariantMap")
     searchRequest = Signal(str)
+    mireRequest = Signal()
     stopRequest = Signal()
     standbyChanged = Signal()
 
@@ -1907,6 +1922,9 @@ def serve_remote(remote, player, port=8091):
                     v = player.set_volume(volume=float(player.mpv.volume or 100) + (5 if k == "volup" else -5))
                 remote.volumeShown.emit(int(round(v["volume"])), v["mute"])     # barre de volume à l'écran
                 return self.reply(200, {"ok": True, "volume": v["volume"], "muet": v["mute"]})
+            if u.path == "/mire":
+                remote.mireRequest.emit()
+                return self.reply(200, {"ok": True})
             if u.path == "/search":
                 remote.searchRequest.emit(q.get("q", "")[:80])
                 return self.reply(200, {"ok": True})
