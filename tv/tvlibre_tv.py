@@ -36,7 +36,9 @@ RELAY = "http://127.0.0.1:8090"
 EXTERNAL_VIDEO = os.environ.get("TVLIBRE_VIDEO") in ("processus", "drm")
 # mpv seul maître de l'écran (sans cage) : l'interface est dessinée hors écran et posée par mpv au-dessus de la vidéo
 DRM_VIDEO = os.environ.get("TVLIBRE_VIDEO") == "drm"
-UA = "Mozilla/5.0 (TV Libre)"
+# Même identité que l'app iPhone et le relais (lecteur courant de ce type de serveur) : un nom inconnu se fait
+# remarquer, voire brider
+UA = "VLC/3.0.21 LibVLC/3.0.21"
 
 
 def fetch_json(url, timeout=25):
