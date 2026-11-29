@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.19.7"
+VERSION = "1.19.8"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -2829,7 +2829,8 @@ class TvInstaller:
         time.sleep(30)
         while True:
             self.check()
-            time.sleep(3600)
+            # échec (réseau, DNS : vu le 29/11 à 22:23) : nouvel essai dans 2 min, pas dans une heure
+            time.sleep(120 if self.error else 3600)
 
     def check(self, force=False):
         with self.lock:
