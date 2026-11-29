@@ -173,6 +173,8 @@ Window {
     }
 
     function menuKey(k) {
+        // Touche Menu : retour direct au rail des sections (Direct, Films…), d'où qu'on soit dans les menus
+        if (k === "menu") { detailItem = null; openSeries = null; area = "rail"; return }
         if (area === "detail") {
             if (k === "left") detailBtn = 0
             else if (k === "right") detailBtn = 1

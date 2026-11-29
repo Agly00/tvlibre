@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.18.0"
+VERSION = "1.18.1"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -3361,6 +3361,27 @@ class DiagMailbox:
 DIAG = DiagMailbox()
 
 
+def tv_watchdog():
+    """L'app télé ne répond plus pendant 30 s (figée) : relancée d'office"""
+    time.sleep(120)
+    misses = 0
+    while True:
+        time.sleep(10)
+        if sh(["systemctl", "is-active", "tvlibre-tv.service"]) != "active":
+            misses = 0
+            continue
+        try:
+            urllib.request.urlopen("http://127.0.0.1:8091/state", timeout=4).read()
+            misses = 0
+        except Exception:
+            misses += 1
+            if misses >= 3:
+                misses = 0
+                log("télé : app figée depuis 30 s, relancée")
+                subprocess.run(["systemctl", "restart", "tvlibre-tv.service"], capture_output=True, timeout=60)
+                time.sleep(60)
+
+
 # ---------------------------------------------------------------- tvdiag : tout le diagnostic en une commande
 TVDIAG = r"""#!/bin/sh
 # tvdiag : état complet de TV Libre sur le Raspberry, à copier-coller tel quel (aucun identifiant IPTV)
@@ -3638,6 +3659,20 @@ class Handler(BaseHTTPRequestHandler):
                 if act == "restart":
                     subprocess.run(["systemctl", "restart", "tvlibre-tv.service"], capture_output=True, timeout=60)
                     return self.js({"ok": True})
+                if act in ("on", "off"):
+                    try:
+                        json.loads(urllib.request.urlopen("http://127.0.0.1:8091/state", timeout=3).read() or b"{}")
+                        alive = True
+                    except Exception:
+                        alive = False
+                    if not alive and sh(["systemctl", "is-active", "tvlibre-tv.service"]) == "active":
+                        # L'app ne répond plus : la télécommande reprend la main (relance ; en veille si demandé)
+                        if act == "off":
+                            os.makedirs("/root/.local/share/tvlibre-tv", exist_ok=True)
+                            open("/root/.local/share/tvlibre-tv/veille", "w").close()
+                        subprocess.run(["systemctl", "restart", "tvlibre-tv.service"], capture_output=True, timeout=60)
+                        log("télécommande : app figée, relancée%s" % (" en veille" if act == "off" else ""))
+                        return self.js({"ok": True, "relancee": True})
                 if act == "on":
                     if sh(["systemctl", "is-active", "tvlibre-tv.service"]) != "active":
                         subprocess.run(["systemctl", "start", "tvlibre-tv.service"], capture_output=True, timeout=60)
@@ -4128,6 +4163,7 @@ def main():
     threading.Thread(target=TV_INSTALL.loop, daemon=True).start()
     threading.Thread(target=AIRPLAY_RX.loop, daemon=True).start()
     threading.Thread(target=DIAG.loop, daemon=True).start()
+    threading.Thread(target=tv_watchdog, daemon=True).start()
     # Journaux gardés d'un démarrage à l'autre : après un plantage du Pi, on voit ce qui l'a précédé
     if not os.path.isdir("/var/log/journal"):
         try:
