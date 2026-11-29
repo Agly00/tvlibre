@@ -1324,6 +1324,14 @@ def evdev_keys(emit):
                 threading.Thread(target=reader, args=(p,), daemon=True).start()
         time.sleep(10)                           # (appareils branchés plus tard)
 
+
+def _proxy_snapshot():
+    try:
+        from vodproxy import PROXY
+        return PROXY.snapshot()
+    except Exception:
+        return None
+
 VOLUME_FILE = os.path.join(DATA, "volume.json")
 
 
@@ -1451,6 +1459,18 @@ class Player(QObject):
                 start = w["pos"] - 5
         url = self._url(it)
         PROBE.begin(it, start, url or "")
+        if url and self.external and it["kind"] in ("movie", "episode"):
+            # Films et séries par l'intermédiaire local (réserve en avance, une seule connexion, reprise exacte)
+            from vodproxy import PROXY
+            PROXY.start(log=lambda *a: print(*a, flush=True))
+            ext = (url.rsplit(".", 1)[-1] if "." in url.rsplit("/", 1)[-1] else "mkv")[:5]
+            url = PROXY.open(url, UA, ext)
+        else:
+            try:
+                from vodproxy import PROXY
+                PROXY.close()                       # (direct : la connexion du film précédent est libérée)
+            except Exception:
+                pass
         self._cur_url, self._recon = url, []
         if url and self.mpv:
             self._lavf(it)
@@ -1615,8 +1635,10 @@ class Player(QObject):
     # le débit) : grosse réserve lue le plus loin possible devant la lecture, connexion muette coupée vite et reprise
     # au bout de la réserve ; après une panne sèche, on attend d'avoir 6 s d'avance avant de repartir (au lieu de
     # repartir à 1 s et recaler aussitôt : 17 arrêts en 2 min le 29/11, boîte noire).
-    VOD_CACHE = {"demuxer-readahead-secs": "900", "demuxer-max-bytes": "600MiB", "demuxer-max-back-bytes": "100MiB",
-                 "cache-pause-wait": "6", "cache-pause-initial": "yes", "network-timeout": "8"}
+    # (la grosse réserve est tenue par l'intermédiaire local vodproxy : mpv ne garde que 15 s devant lui, pour que
+    #  l'intermédiaire voie la vraie avance et décide d'une nouvelle connexion à bon escient)
+    VOD_CACHE = {"demuxer-readahead-secs": "15", "demuxer-max-bytes": "80MiB", "demuxer-max-back-bytes": "40MiB",
+                 "cache-pause-wait": "6", "cache-pause-initial": "yes", "network-timeout": "60"}
     LIVE_CACHE = {"demuxer-readahead-secs": "20", "demuxer-max-bytes": "150MiB", "demuxer-max-back-bytes": "50MiB",
                   "cache-pause-wait": "2", "cache-pause-initial": "no", "network-timeout": "8"}
 
@@ -1656,6 +1678,14 @@ class Player(QObject):
 
     @Slot()
     def stop(self):
+        try:
+            from vodproxy import PROXY
+            PROXY.close()                           # connexion au serveur libérée tout de suite
+        except Exception:
+            pass
+        self._stop_inner()
+
+    def _stop_inner(self):
         PROBE.end("arrêt")
         it = self._item
         if it and it.get("kind") in ("movie", "episode") and self._dur > 0 and self._pos > 5:
@@ -1966,7 +1996,8 @@ def serve_remote(remote, player, port=8091):
                 return self.reply(200, {"playing": player._playing, "name": it.get("name"), "kind": it.get("kind"),
                                         "since": getattr(player, "since", 0), "standby": remote.standby,
                                         "awake_since": remote.awake_since, "version": remote.version,
-                                        "mise_a_jour_prete": remote._disk_version() not in ("", remote.version)})
+                                        "mise_a_jour_prete": remote._disk_version() not in ("", remote.version),
+                                        "reserve_film": _proxy_snapshot()})
             if u.path == "/power":
                 remote.set_standby(q.get("on") == "0")
                 return self.reply(200, {"ok": True, "standby": remote.standby})

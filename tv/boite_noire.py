@@ -362,7 +362,7 @@ def sys_loop():
             import urllib.request
             app_state.clear()
             app_state.update(json.loads(urllib.request.urlopen("http://127.0.0.1:8091/state", timeout=1).read()))
-            d["app"] = {k: app_state.get(k) for k in ("playing", "name", "kind", "standby")}
+            d["app"] = {k: app_state.get(k) for k in ("playing", "name", "kind", "standby", "reserve_film")}
         except Exception:
             d["app"] = "ne répond pas"
         ps = procs()

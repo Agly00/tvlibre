@@ -1,0 +1,359 @@
+"""Intermédiaire local des films et séries (même principe que Remux.swift dans l'app iPhone, et que le cache de Kodi).
+
+Une seule connexion au serveur à la fois, qui lit le film en avance (jusqu'à ~15 min ou 400 Mo) dans des morceaux
+de 4 Mo en mémoire. mpv lit toujours dans cette réserve, par http://127.0.0.1:8093/v/<jeton>.<ext> (avec Range).
+
+Le serveur accorde une rafale à chaque nouvelle connexion puis bride (observé par Agly, confirmé par la boîte noire
+le 29/11 : 3,9 Mo/s juste après une reconnexion). La connexion n'est donc relancée, toujours à l'endroit exact où
+la réserve s'arrête et jamais en double, que :
+  - quand elle est muette (8 s sans données), avec un délai croissant si ça se répète ;
+  - quand la situation devient critique (moins de 60 s d'avance ET débit sous 1,3 fois celui du film depuis 15 s),
+    au plus une fois toutes les 3 minutes, pour ne pas se faire repérer par le serveur ;
+  - quand la réserve est pleine : la connexion est fermée, puis rouverte quand elle redescend (nouvelle rafale).
+Une lecture loin de la réserve (index en fin de fichier, saut) est servie par la même connexion repositionnée ;
+la réserve déjà chargée n'est pas jetée tant qu'elle reste proche d'une lecture récente."""
+
+import collections
+import http.server
+import socketserver
+import threading
+import time
+import urllib.request
+import uuid
+
+CHUNK = 4 << 20
+AHEAD_MAX_BYTES = 400 << 20
+AHEAD_MAX_S = 900
+REFILL_BELOW = 0.75              # la réserve pleine est rouverte quand elle redescend sous 75 %
+BACK_BYTES = 48 << 20
+SILENT_S = 8
+CRITICAL_AHEAD_S = 60
+CRITICAL_RATE = 1.3
+CYCLE_MIN_INTERVAL = 180
+PORT = 8093
+
+
+class Film:
+    def __init__(self, url, ua, log):
+        self.url, self.ua, self.log = url, ua, log
+        self.token = uuid.uuid4().hex[:12]
+        self.chunks = {}                     # index -> bytearray (plein ou en cours)
+        self.total = None
+        self.cond = threading.Condition()
+        self.want = 0                        # position que la connexion doit servir (première donnée manquante utile)
+        self.reads = collections.deque()     # (t, position lue par mpv)
+        self.delivered = collections.deque() # (t, octets livrés à mpv)
+        self.received = collections.deque()  # (t, octets reçus du serveur)
+        self.conn_pos = None                 # position courante de la connexion (None : fermée)
+        self.closed = False
+        self.waiting = None                  # position attendue par une lecture bloquée
+        self.stats = {"connexions": 0, "relances_critiques": 0, "relances_muettes": 0, "pleine": 0,
+                      "derniere_relance": 0.0, "erreurs": 0}
+        threading.Thread(target=self._fetch_loop, daemon=True).start()
+
+    # -------------------------------------------------- réserve
+    def _have(self, pos):
+        c = self.chunks.get(pos // CHUNK)
+        return c is not None and pos % CHUNK < len(c)
+
+    def _contig_end(self, pos):
+        """Fin de la partie chargée sans trou à partir de pos"""
+        while True:
+            c = self.chunks.get(pos // CHUNK)
+            if c is None:
+                return pos
+            end = (pos // CHUNK) * CHUNK + len(c)
+            if pos >= end:
+                return pos
+            if len(c) < CHUNK:
+                return end
+            pos = end
+
+    def _rate(self, dq, window):
+        now = time.time()
+        while dq and now - dq[0][0] > 120:
+            dq.popleft()
+        n = sum(b for t, b in dq if now - t <= window)
+        return n / window
+
+    def film_rate(self):
+        """Débit du film (octets/s), d'après ce que mpv consomme sur 60 s (au moins 150 ko/s par prudence)"""
+        return max(150e3, self._rate(self.delivered, 60))
+
+    def reader_pos(self):
+        return self.reads[-1][1] if self.reads else 0
+
+    def ahead_bytes(self):
+        p = self.reader_pos()
+        return self._contig_end(p) - p
+
+    def snapshot(self):
+        with self.cond:
+            fr = self.film_rate()
+            ab = self.ahead_bytes()
+            return dict(self.stats, avance_s=round(ab / fr, 1), avance_mo=round(ab / 1e6, 1),
+                        debit_ko_s=round(self._rate(self.received, 10) / 1e3), film_ko_s=round(fr / 1e3),
+                        connexion_ouverte=self.conn_pos is not None,
+                        memoire_mo=round(sum(len(c) for c in self.chunks.values()) / 1e6))
+
+    def _prune(self):
+        """Ne garde que ce qui est proche des lectures de la dernière minute (index de fin de fichier compris)"""
+        now = time.time()
+        while self.reads and now - self.reads[0][0] > 60 and len(self.reads) > 1:
+            self.reads.popleft()
+        keep = set()
+        for _, p in list(self.reads)[-50:] + [(0, self.want)]:
+            lo, hi = max(0, p - BACK_BYTES), p + AHEAD_MAX_BYTES + CHUNK
+            keep.update(range(lo // CHUNK, hi // CHUNK + 1))
+        for i in list(self.chunks):
+            if i not in keep:
+                del self.chunks[i]
+
+    # -------------------------------------------------- connexion unique au serveur
+    def _align(self, pos):
+        """Début de connexion valable pour servir pos : la suite exacte de ce qu'on a dans son morceau"""
+        i = pos // CHUNK
+        c = self.chunks.get(i)
+        return i * CHUNK + (len(c) if c is not None else 0)
+
+    def _target(self):
+        """Où la connexion doit être, ou None si rien à charger (réserve pleine)"""
+        if self.waiting is not None and not self._have(self.waiting):
+            return self._align(self.waiting)                          # une lecture attend : priorité
+        p = self.reader_pos()
+        end = self._contig_end(p)
+        limit = min(AHEAD_MAX_BYTES, int(self.film_rate() * AHEAD_MAX_S))
+        if self.total is not None and end >= self.total:
+            return None
+        if end - p >= limit:
+            return None
+        if self.conn_pos is None and end - p >= limit * REFILL_BELOW:
+            return None                                               # (réserve encore haute : on ne rouvre pas)
+        return end
+
+    def _fetch_loop(self):
+        backoff = 1.0
+        while not self.closed:
+            with self.cond:
+                target = self._target()
+                while target is None and not self.closed:
+                    if self.conn_pos is not None:
+                        self.stats["pleine"] += 1
+                    self.conn_pos = None
+                    self.cond.wait(2)
+                    target = self._target()
+                if self.closed:
+                    return
+            try:
+                self._stream_from(target)
+                backoff = 1.0
+            except Exception as e:
+                self.stats["erreurs"] += 1
+                if "timed out" in str(e).lower():
+                    self.stats["relances_muettes"] += 1
+                self.log("films : connexion interrompue (%s), reprise dans %.0f s" % (str(e)[:80], backoff))
+                time.sleep(backoff)
+                backoff = min(30.0, backoff * 2)
+            with self.cond:
+                self.conn_pos = None
+            time.sleep(0.5)                      # (le serveur voit la fermeture avant la connexion suivante)
+
+    def _stream_from(self, start):
+        req = urllib.request.Request(self.url, headers={"User-Agent": self.ua, "Range": "bytes=%d-" % start})
+        r = urllib.request.urlopen(req, timeout=SILENT_S)
+        with self.cond:
+            self.stats["connexions"] += 1
+            if r.status == 206:
+                cr = r.headers.get("Content-Range", "")
+                if "/" in cr and cr.rsplit("/", 1)[1].isdigit():
+                    self.total = int(cr.rsplit("/", 1)[1])
+            elif r.status == 200:
+                if start != 0:
+                    raise IOError("le serveur ignore la position demandée")
+                cl = r.headers.get("Content-Length")
+                if cl and cl.isdigit():
+                    self.total = int(cl)
+            self.conn_pos = start
+        opened = time.time()
+        slow_since = None
+        pos = start
+        while not self.closed:
+            data = r.read(64 << 10)          # (délai de lecture : SILENT_S, connexion muette → exception)
+            if not data:
+                r.close()
+                return
+            now = time.time()
+            with self.cond:
+                self.received.append((now, len(data)))
+                off = 0
+                while off < len(data):
+                    i, o = pos // CHUNK, pos % CHUNK
+                    c = self.chunks.get(i)
+                    if c is None and o == 0:
+                        c = self.chunks[i] = bytearray()
+                    if c is None or len(c) < o:
+                        r.close()            # (morceau élagué entre-temps : on repart d'une position valable)
+                        return
+                    if len(c) > o:           # déjà là (relecture d'une zone connue) : on avance
+                        n = min(len(c) - o, len(data) - off)
+                    else:
+                        n = min(CHUNK - o, len(data) - off)
+                        c.extend(data[off:off + n])
+                    off += n
+                    pos += n
+                self.conn_pos = pos
+                self.cond.notify_all()
+                target = self._target()
+                if target is None or target != pos:
+                    r.close()                # réserve pleine, ou lecture ailleurs : on se repositionne
+                    return
+                # situation critique : peu d'avance et débit bridé → nouvelle connexion (rafale), rarement
+                fr = self.film_rate()
+                rate = self._rate(self.received, 10)
+                ahead_s = self.ahead_bytes() / fr
+                if ahead_s < CRITICAL_AHEAD_S and rate < CRITICAL_RATE * fr and now - opened > 15:
+                    slow_since = slow_since or now
+                else:
+                    slow_since = None
+                if slow_since and now - slow_since > 15 and now - self.stats["derniere_relance"] > CYCLE_MIN_INTERVAL:
+                    self.stats["relances_critiques"] += 1
+                    self.stats["derniere_relance"] = now
+                    self.log("films : avance %.0f s, débit %.0f ko/s pour %.0f ko/s : nouvelle connexion" % (
+                        ahead_s, rate / 1e3, fr / 1e3))
+                    r.close()
+                    return
+                if len(self.received) % 64 == 0:
+                    self._prune()
+
+    # -------------------------------------------------- lecture par mpv
+    def read(self, pos, n, timeout=45):
+        """Jusqu'à n octets à partir de pos (attend qu'ils arrivent)"""
+        deadline = time.time() + timeout
+        with self.cond:
+            self.reads.append((time.time(), pos))
+            while not self._have(pos):
+                if self.total is not None and pos >= self.total:
+                    return b""
+                self.waiting = pos
+                self.cond.notify_all()
+                left = deadline - time.time()
+                if left <= 0 or self.closed:
+                    self.waiting = None
+                    raise TimeoutError("données absentes")
+                self.cond.wait(min(1.0, left))
+            if self.waiting == pos:
+                self.waiting = None
+            c = self.chunks[pos // CHUNK]
+            o = pos % CHUNK
+            out = bytes(c[o:o + n])
+            self.delivered.append((time.time(), len(out)))
+            self.reads.append((time.time(), pos + len(out)))
+            self.cond.notify_all()
+            return out
+
+    def close(self):
+        with self.cond:
+            self.closed = True
+            self.chunks.clear()
+            self.cond.notify_all()
+
+
+class _Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):
+        pass
+
+    def do_HEAD(self):
+        self._serve(head=True)
+
+    def do_GET(self):
+        self._serve(head=False)
+
+    def _serve(self, head):
+        tok = self.path.split("/")[-1].split(".")[0]
+        film = PROXY.films.get(tok)
+        if film is None:
+            self.send_error(404)
+            return
+        start = 0
+        rng = self.headers.get("Range", "")
+        if rng.startswith("bytes="):
+            try:
+                start = int(rng[6:].split("-")[0] or 0)
+            except ValueError:
+                start = 0
+        # taille du film : connue après la première réponse du serveur
+        t0 = time.time()
+        while film.total is None and time.time() - t0 < 30 and not film.closed:
+            with film.cond:
+                if film.waiting is None and not film.reads:
+                    film.waiting = start
+                    film.cond.notify_all()
+                film.cond.wait(0.5)
+        total = film.total
+        if total is not None and start >= total:
+            self.send_response(416)
+            self.send_header("Content-Range", "bytes */%d" % total)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self.send_response(206 if (rng or start) else 200)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Type", "application/octet-stream")
+        if total is not None:
+            self.send_header("Content-Length", str(total - start))
+            if rng or start:
+                self.send_header("Content-Range", "bytes %d-%d/%d" % (start, total - 1, total))
+        self.end_headers()
+        if head:
+            return
+        pos = start
+        try:
+            while total is None or pos < total:
+                data = film.read(pos, 256 << 10)
+                if not data:
+                    break
+                self.wfile.write(data)
+                pos += len(data)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            return
+
+
+class _Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+class VodProxy:
+    def __init__(self):
+        self.films = {}
+        self.current = None
+        self.log = print
+        self._srv = None
+
+    def start(self, log=print):
+        self.log = log
+        if self._srv is None:
+            self._srv = _Server(("127.0.0.1", PORT), _Handler)
+            threading.Thread(target=self._srv.serve_forever, daemon=True).start()
+
+    def open(self, url, ua, ext="mkv"):
+        """Adresse locale à donner à mpv ; la lecture précédente est fermée (une seule connexion au serveur)"""
+        self.close()
+        f = Film(url, ua, self.log)
+        self.films[f.token] = f
+        self.current = f
+        return "http://127.0.0.1:%d/v/%s.%s" % (PORT, f.token, ext or "mkv")
+
+    def close(self):
+        for t, f in list(self.films.items()):
+            f.close()
+            del self.films[t]
+        self.current = None
+
+    def snapshot(self):
+        return self.current.snapshot() if self.current else None
+
+
+PROXY = VodProxy()
