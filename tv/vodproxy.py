@@ -14,10 +14,12 @@ Une lecture loin de la réserve (index en fin de fichier, saut) est servie par l
 la réserve déjà chargée n'est pas jetée tant qu'elle reste proche d'une lecture récente."""
 
 import collections
+import http.client
 import http.server
 import socketserver
 import threading
 import time
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -26,7 +28,8 @@ AHEAD_MAX_BYTES = 400 << 20
 AHEAD_MAX_S = 900
 REFILL_BELOW = 0.75              # la réserve pleine est rouverte quand elle redescend sous 75 %
 BACK_BYTES = 48 << 20
-SILENT_S = 8
+SILENT_S = 12                    # (app iPhone : 12 s de silence avant relance)
+CONNECT_S = 30                   # (app iPhone : 30 s pour qu'une connexion réponde ; le serveur est parfois lent)
 CRITICAL_AHEAD_S = 60
 CRITICAL_RATE = 1.3
 CYCLE_MIN_INTERVAL = 180
@@ -158,9 +161,31 @@ class Film:
                 self.conn_pos = None
             time.sleep(0.5)                      # (le serveur voit la fermeture avant la connexion suivante)
 
+    def _open(self, start):
+        """Connexion au serveur (redirections suivies), 30 s pour répondre, puis 12 s de silence au plus"""
+        url = self.url
+        for _ in range(6):
+            u = urllib.parse.urlsplit(url)
+            cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
+            conn = cls(u.hostname, u.port, timeout=CONNECT_S)
+            path = (u.path or "/") + ("?" + u.query if u.query else "")
+            conn.request("GET", path, headers={"User-Agent": self.ua, "Range": "bytes=%d-" % start,
+                                               "Connection": "close"})
+            r = conn.getresponse()
+            if r.status in (301, 302, 303, 307, 308) and r.getheader("Location"):
+                url = urllib.parse.urljoin(url, r.getheader("Location"))
+                conn.close()
+                continue
+            if r.status >= 400:
+                conn.close()
+                raise IOError("HTTP %d" % r.status)
+            conn.sock.settimeout(SILENT_S)
+            r.headers = r.msg
+            return r
+        raise IOError("trop de redirections")
+
     def _stream_from(self, start):
-        req = urllib.request.Request(self.url, headers={"User-Agent": self.ua, "Range": "bytes=%d-" % start})
-        r = urllib.request.urlopen(req, timeout=SILENT_S)
+        r = self._open(start)
         with self.cond:
             self.stats["connexions"] += 1
             if r.status == 206:
