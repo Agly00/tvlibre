@@ -381,7 +381,7 @@ def sys_loop():
 
 
 LOG_ALERT = re.compile(r"error|fail|timeout|underrun|flip|modeset|hotplug|ELD|swiotlb|Invalid video timestamp|"
-                       r"lost|disconnect|EGL|interface bloquée|interface → écran|réglage lent", re.I)
+                       r"lost|disconnect|EGL|interface bloquée|interface → écran", re.I)
 
 
 def log_loop(args):

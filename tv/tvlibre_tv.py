@@ -1292,7 +1292,7 @@ class UiOverlay(QObject):
             lag = time.monotonic() - LAST_KEY[0]
             first = LAST_KEY[0] != getattr(self, "_seen_key", None)
             self._seen_key = LAST_KEY[0]
-            if cost > 0.25 or (first and 0.3 < lag < 10):
+            if cost > 0.25 or (first and 0.6 < lag < 10):
                 print("interface → écran : image %.0f ms, %.1f s après la dernière touche" % (cost * 1000, lag), flush=True)
         except Exception as e:
             print("interface → mpv :", e, flush=True)
@@ -2014,17 +2014,12 @@ def serve_remote(remote, player, port=8091):
             u = urllib.parse.urlparse(self.path)
             q = dict(urllib.parse.parse_qsl(u.query))
             if u.path == "/key" and q.get("k") in ("volup", "voldown", "mute") and player.mpv:
-                t0 = time.monotonic()
-                LAST_KEY[0] = t0                       # (délai touche → écran mesuré comme pour la télécommande)
                 k = q["k"]
                 if k == "mute":
                     v = player.set_volume(mute=not player.mpv.mute)
                 else:
                     v = player.set_volume(volume=float(player.mpv.volume or 100) + (5 if k == "volup" else -5))
                 remote.volumeShown.emit(int(round(v["volume"])), v["mute"])     # barre de volume à l'écran
-                d = time.monotonic() - t0
-                if d > 0.3:
-                    print("volume : réglage lent, %.1f s dans l'app" % d, flush=True)
                 return self.reply(200, {"ok": True, "volume": v["volume"], "muet": v["mute"]})
             if u.path == "/mire":
                 remote.mireRequest.emit()
@@ -2052,7 +2047,6 @@ def serve_remote(remote, player, port=8091):
                 self.wfile.write(body)
                 return
             if u.path == "/key" and q.get("k") in ("up", "down", "left", "right", "ok", "back", "play", "menu"):
-                LAST_KEY[0] = time.monotonic()
                 remote.key.emit(q["k"])
                 return self.reply(200, {"ok": True})
             if u.path == "/state":
