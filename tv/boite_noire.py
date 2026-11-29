@@ -218,8 +218,10 @@ SHOT2 = Mpv(events=False)
 
 
 def drm_capture():
-    """Mode « mpv seul à l'écran » : mpv capture ce qu'il envoie à la télé (vidéo + interface), 1 fois/s, sans bloquer
-    la lecture ; miniature lue ici"""
+    """Mode « mpv seul à l'écran » : la vidéo passe par un calque direct de la sortie HDMI, que mpv ne peut pas
+    capturer (une capture ne montrerait que l'interface, d'où de faux « écrans noirs »). La surveillance s'y fait par
+    les comptes de mpv (images jetées, en retard) et les journaux."""
+    return b""
     p = os.path.join(RUN, "boite-noire-sortie.jpg")
     try:
         os.remove(p)

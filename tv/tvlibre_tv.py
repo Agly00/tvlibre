@@ -1467,6 +1467,12 @@ class Player(QObject):
             # (carte d'affichage explicite : sur le Pi 4, card0 est la puce de calcul sans écran, mpv la prenait)
             opts = dict(self._common, vo="gpu", gpu_context="drm", drm_device=getattr(drm_output, "device",
                         "/dev/dri/card1"), drm_connector=conn, drm_mode=mode,
+                        # Modèle Kodi/LibreELEC : images du décodeur posées telles quelles sur le calque vidéo de la
+                        # sortie HDMI (y compris le format SAND du HEVC, que la puce graphique ne sait pas lire
+                        # vite : 154 % de processeur et image absente le 29/11) ; mpv dessine l'interface sur le
+                        # calque du dessus, transparent ailleurs
+                        gpu_hwdec_interop="drmprime-overlay", drm_draw_plane="overlay",
+                        drm_drmprime_video_plane="primary",
                         profile="fast", force_window="yes", osd_level=0, input_vo_keyboard=False,
                         terminal=True, term_osd="no", term_status_msg="",
                         msg_level="all=warn,vd=info,cplayer=warn")
@@ -1477,7 +1483,8 @@ class Player(QObject):
                         cursor_autohide="always", terminal=True, term_osd="no", term_status_msg="",
                         msg_level="all=warn,vd=info,cplayer=warn")
         if os.environ.get("TVLIBRE_TEST_VO"):            # (essais hors du Pi)
-            for k in ("gpu_context", "drm_device", "drm_connector", "drm_mode", "audio_device", "hwdec"):
+            for k in ("gpu_context", "drm_device", "drm_connector", "drm_mode", "audio_device", "hwdec",
+                      "gpu_hwdec_interop", "drm_draw_plane", "drm_drmprime_video_plane"):
                 opts.pop(k, None)
             opts["vo"], opts["ao"] = os.environ["TVLIBRE_TEST_VO"], "null"
         self.mpv = MpvProc(opts, os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "tvlibre-mpv.sock"))
