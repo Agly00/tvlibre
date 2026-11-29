@@ -641,6 +641,7 @@ Window {
                     Text { text: liveBanner.ch.num || ""; color: accent; font.pixelSize: 34; font.weight: Font.Bold }
                     Text { text: liveBanner.ch.name || ""; color: fg; font.pixelSize: 34; font.weight: Font.Bold }
                     Text { text: (catalog.groups[groupIndex] || {}).name || ""; color: dim; font.pixelSize: 24; anchors.bottom: parent.bottom; anchors.bottomMargin: 4 }
+                    Text { text: player.source; color: accent; font.pixelSize: 24; anchors.bottom: parent.bottom; anchors.bottomMargin: 4 }
                 }
                 Text { text: liveBanner.e.now || " "; color: fg; font.pixelSize: 30; width: parent.width; elide: Text.ElideRight }
                 Item {

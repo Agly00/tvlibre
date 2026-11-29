@@ -1,7 +1,7 @@
 """Grille TV Libre (même règles que l'app iPhone, fichier lineup.json commun).
 
 Ordre : TNT, autres chaînes françaises par thème, Suisse romande, Royaume-Uni, États-Unis.
-Flux Xtream d'abord ; une liste « Netplus » seulement en repli pour les chaînes de la grille.
+Chaînes de la grille : Netplus d'abord, Xtream en secours (guide et replay restent sur Xtream).
 """
 import json
 import os
@@ -142,7 +142,8 @@ def build(channels, excluded=(), moved=None, merged=None):
                 break
 
     def ordered(ch):
-        ch["streams"].sort(key=lambda s: 0 if s.get("xtream") else 1)
+        # Netplus d'abord pour les chaînes de la grille (stable, demandé le 29/11) ; Xtream en secours
+        ch["streams"].sort(key=lambda s: 1 if s.get("xtream") else 0)
         return ch
 
     out = []

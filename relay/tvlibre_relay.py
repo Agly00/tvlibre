@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.19.9"
+VERSION = "1.20.0"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -3552,11 +3552,19 @@ def remote_guard():
                 log("télécommande de la télé : app figée, relancée")
                 subprocess.run(["systemctl", "restart", "tvlibre-tv.service"], capture_output=True, timeout=60)
 
+    seen = []
+
     def reader(path):
         try:
-            f = open(path, "rb", buffering=0)
+            name = open("/sys/class/input/%s/device/name" % os.path.basename(path)).read().strip()
         except OSError:
+            name = os.path.basename(path)
+        try:
+            f = open(path, "rb", buffering=0)
+        except OSError as e:
+            log("télécommande : %s illisible (%s)" % (path, e))
             return
+        log("télécommande : écoute de %s (%s)" % (path, name))
         while True:
             try:
                 data = f.read(size)
@@ -3565,6 +3573,13 @@ def remote_guard():
             if len(data) < size:
                 return
             _s, _u, typ, code, val = struct.unpack(fmt, data)
+            if typ == 1 and val in (1, 2):
+                # trace de chaque touche reçue (code, appareil, appui ou répétition), 40 par minute au plus
+                now = time.time()
+                seen[:] = [t for t in seen if now - t < 60]
+                if len(seen) < 40:
+                    seen.append(now)
+                    log("touche reçue : code %d (%s) sur %s" % (code, "appui" if val == 1 else "répétition", name))
             if typ == 1 and val == 1:
                 threading.Thread(target=on_key, args=(code,), daemon=True).start()
 

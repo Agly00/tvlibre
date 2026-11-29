@@ -327,7 +327,9 @@ class Catalog(QObject):
                       for x in c["streams"] if x.get("id") or x.get("url")]
                 if not st:
                     continue
-                ch = {"id": st[0]["id"] or st[0]["url"], "url": st[0]["url"], "streams": st, "name": c["name"], "logo": c.get("logo", ""), "num": num,
+                # (identifiant : le premier flux Xtream, pour le guide et le replay, même si Netplus passe d'abord)
+                xid = next((x["id"] for x in st if x["id"]), "")
+                ch = {"id": xid or st[0]["url"], "url": st[0]["url"], "streams": st, "name": c["name"], "logo": c.get("logo", ""), "num": num,
                       "kind": "live", "group": title, "archive": max(x["archive_days"] for x in st),
                       "hue": rnd.random() if rnd else 0.6}
                 lst.append(ch)
@@ -1706,6 +1708,7 @@ class Player(QObject):
             if self.mpv:
                 self._cur_url = it["url"] or self.xt.live_url(it["id"])
                 self.mpv.play(self._cur_url)
+            self.changed.emit()
 
     @Slot()
     def playTest(self):
@@ -1762,6 +1765,16 @@ class Player(QObject):
     @Property("QVariantMap", notify=changed)
     def item(self):
         return self._item or {}
+
+    @Property(str, notify=changed)
+    def source(self):
+        """Source du direct en cours, pour le bandeau : « Netplus » ou « Xtream », et quel flux sur combien"""
+        it = self._item or {}
+        if it.get("kind") != "live":
+            return ""
+        st = it.get("streams") or []
+        name = "Netplus" if it.get("url") and "netplus" in it.get("url", "").lower() else ("liste M3U" if it.get("url") else "Xtream")
+        return name + ("  ·  flux %d/%d" % (it.get("_tried", 1), len(st)) if len(st) > 1 else "")
 
     @Property(bool, notify=changed)
     def playing(self):
