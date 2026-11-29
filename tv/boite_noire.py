@@ -132,12 +132,15 @@ class Mpv:
             self.s = None
             return None
 
-    def command(self, cmd):
+    def command(self, cmd, async_=False):
         if self.s is None:
             self._connect()
         try:
             self.rid += 1
-            self.s.sendall((json.dumps({"command": cmd, "request_id": self.rid}) + "\n").encode())
+            msg = {"command": cmd, "request_id": self.rid}
+            if async_:
+                msg["async"] = True                 # (sans bloquer la lecture)
+            self.s.sendall((json.dumps(msg) + "\n").encode())
             self.s.recv(65536)                       # réponse lue (et jetée)
         except (OSError, AttributeError):
             self.s = None
@@ -160,7 +163,7 @@ def mpv_window_luma():
         os.remove(p)
     except OSError:
         pass
-    SHOT.command(["screenshot-to-file", p, "window"])
+    SHOT.command(["screenshot-to-file", p, "window"], async_=True)
     for _ in range(20):
         time.sleep(0.05)
         if os.path.exists(p) and os.path.getsize(p) > 0:
@@ -211,23 +214,54 @@ def wayland_env():
     return dict(os.environ, XDG_RUNTIME_DIR=RUN, WAYLAND_DISPLAY=os.path.basename(socks[0]))
 
 
+SHOT2 = Mpv(events=False)
+
+
+def drm_capture():
+    """Mode « mpv seul à l'écran » : mpv capture ce qu'il envoie à la télé (vidéo + interface), 1 fois/s, sans bloquer
+    la lecture ; miniature lue ici"""
+    p = os.path.join(RUN, "boite-noire-sortie.jpg")
+    try:
+        os.remove(p)
+    except OSError:
+        pass
+    SHOT2.command(["screenshot-to-file", p, "window"], async_=True)
+    for _ in range(15):
+        time.sleep(0.05)
+        if os.path.exists(p) and os.path.getsize(p) > 0:
+            break
+    try:
+        from PySide6.QtGui import QImage
+        img = QImage(p)
+        if img.isNull():
+            return b""
+        img = img.scaled(77, 43).convertToFormat(QImage.Format_RGB888)
+        return bytes(img.constBits())[: img.sizeInBytes()]
+    except Exception:
+        return b""
+
+
 def screen_loop():
     bright, black_since, same, last = False, None, 0, None
     while True:
-        time.sleep(0.12)
         env = wayland_env()
         if env is None:
-            time.sleep(2)
-            continue
-        try:
-            r = subprocess.run(["grim", "-t", "ppm", "-s", "0.04", "-"], capture_output=True, timeout=2, env=env)
-            parts = r.stdout.split(b"\n", 3)
-            px = parts[3] if len(parts) == 4 else b""
-        except Exception:
-            continue
-        if not px:
-            push("sortie", {"erreur": (r.stderr or b"")[:120].decode("utf-8", "replace")})
-            continue
+            # pas de cage : capture par mpv (mode par défaut depuis le 29/11)
+            time.sleep(1.0)
+            px = drm_capture()
+            if not px:
+                continue
+        else:
+            time.sleep(0.12)
+            try:
+                r = subprocess.run(["grim", "-t", "ppm", "-s", "0.04", "-"], capture_output=True, timeout=2, env=env)
+                parts = r.stdout.split(b"\n", 3)
+                px = parts[3] if len(parts) == 4 else b""
+            except Exception:
+                continue
+            if not px:
+                push("sortie", {"erreur": (r.stderr or b"")[:120].decode("utf-8", "replace")})
+                continue
         luma = sum(px) / len(px)
         sig = px[::7]
         moved = None if last is None else sum(abs(a - b) for a, b in zip(sig, last)) / max(1, len(sig))
@@ -252,7 +286,7 @@ def screen_loop():
         # gel : image strictement identique pendant 1,5 s alors que la vidéo avance
         if moved is not None and moved < 0.05 and playing and luma >= 8:
             same += 1
-            if same == 12:
+            if same == (12 if env is not None else 2):
                 trigger("image figée à l'écran", pos=mpv_state.get("time-pos"))
         else:
             same = 0

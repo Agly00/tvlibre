@@ -7,7 +7,7 @@ Window {
     id: win
     visible: true
     width: 1920; height: 1080
-    visibility: demoMode ? Window.Windowed : Window.FullScreen
+    visibility: (demoMode || offscreenUi) ? Window.Windowed : Window.FullScreen
     // (vidéo à part sous l'interface : fond transparent, sinon il la cacherait)
     color: externalVideo ? "transparent" : "black"
     // Vidéo à part : pendant la lecture sans rien à montrer par-dessus, l'interface se retire (cage affiche la

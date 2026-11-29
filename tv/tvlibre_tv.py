@@ -33,7 +33,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG = os.environ.get("TVLIBRE_TV_CONFIG", "/etc/tvlibre/tv.json")
 DATA = os.path.expanduser(os.environ.get("TVLIBRE_TV_DATA", "~/.local/share/tvlibre-tv"))
 RELAY = "http://127.0.0.1:8090"
-EXTERNAL_VIDEO = os.environ.get("TVLIBRE_VIDEO") == "processus"
+EXTERNAL_VIDEO = os.environ.get("TVLIBRE_VIDEO") in ("processus", "drm")
+# mpv seul maître de l'écran (sans cage) : l'interface est dessinée hors écran et posée par mpv au-dessus de la vidéo
+DRM_VIDEO = os.environ.get("TVLIBRE_VIDEO") == "drm"
 UA = "Mozilla/5.0 (TV Libre)"
 
 
@@ -699,7 +701,8 @@ class Probe:
         procs = {"app": os.getpid()}
         if p is not None and getattr(p, "external", False) and getattr(p.mpv, "proc", None):
             procs["mpv"] = p.mpv.pid
-            procs["ecran"] = os.getppid()
+            if not DRM_VIDEO:
+                procs["ecran"] = os.getppid()
         out = {}
         for k, pid in procs.items():
             try:
@@ -1191,6 +1194,96 @@ def wayland_screen():
         pass
 
 
+
+def drm_output():
+    """Prise HDMI de la télé et mode (mêmes choix que le relais : /etc/tvlibre/eglfs.json)"""
+    conn, mode = "HDMI-A-2", "1920x1080@50"
+    try:
+        for o in json.load(open("/etc/tvlibre/eglfs.json")).get("outputs", []):
+            if o.get("mode", "off") != "off":
+                conn = re.sub(r"^HDMI(\d)$", r"HDMI-A-\1", o["name"])
+                mode = o["mode"]
+    except Exception:
+        pass
+    return conn, mode
+
+
+class UiOverlay(QObject):
+    """Interface dessinée hors écran (processeur) et posée par mpv au-dessus de la vidéo (overlay-add), à chaque
+    changement, au plus 20 fois par seconde. Deux fichiers en mémoire alternés pour ne jamais montrer une image
+    à moitié écrite."""
+    def __init__(self, win, player):
+        super().__init__()
+        self.win, self.player = win, player
+        self.dirty, self.n = True, 0
+        self.paths = ["/dev/shm/tvlibre-ui-%d.bgra" % i for i in (0, 1)]
+        win.afterRendering.connect(self._mark, Qt.DirectConnection)
+        self.t = QTimer(self)
+        self.t.timeout.connect(self._push)
+        self.t.start(50)
+
+    def _mark(self):
+        self.dirty = True
+
+    def force(self):
+        self.dirty = True
+
+    def _push(self):
+        if not self.dirty or not self.player.mpv:
+            return
+        self.dirty = False
+        try:
+            from PySide6.QtGui import QImage
+            img = self.win.grabWindow()
+            if img.format() != QImage.Format_ARGB32_Premultiplied:
+                img = img.convertToFormat(QImage.Format_ARGB32_Premultiplied)   # = BGRA prémultiplié
+            path = self.paths[self.n % 2]
+            self.n += 1
+            with open(path, "wb") as f:
+                f.write(bytes(img.constBits())[: img.sizeInBytes()])
+            self.player.mpv.command("overlay-add", 0, 0, 0, path, 0, "bgra", img.width(), img.height(),
+                                    img.bytesPerLine())
+        except Exception as e:
+            print("interface → mpv :", e, flush=True)
+
+
+def evdev_keys(emit):
+    """Touches de la télécommande de la télé (HDMI-CEC) et d'un éventuel clavier, lues directement : l'interface
+    hors écran ne reçoit plus le clavier"""
+    import glob
+    import struct
+    codes = {103: "up", 108: "down", 105: "left", 106: "right", 402: "up", 403: "down",
+             28: "ok", 96: "ok", 352: "ok", 353: "ok", 57: "play",
+             1: "back", 14: "back", 158: "back", 174: "back", 128: "back",
+             139: "menu", 102: "menu", 172: "menu",
+             164: "play", 207: "play", 119: "play", 201: "play"}
+    fmt = "llHHi"
+    size = struct.calcsize(fmt)
+
+    def reader(path):
+        try:
+            f = open(path, "rb", buffering=0)
+        except OSError:
+            return
+        while True:
+            try:
+                data = f.read(size)
+            except OSError:
+                return
+            if len(data) < size:
+                return
+            _s, _u, typ, code, val = struct.unpack(fmt, data)
+            if typ == 1 and val in (1, 2) and code in codes:
+                emit(codes[code])
+
+    started = set()
+    while True:
+        for p in glob.glob("/dev/input/event*"):
+            if p not in started:
+                started.add(p)
+                threading.Thread(target=reader, args=(p,), daemon=True).start()
+        time.sleep(10)                           # (appareils branchés plus tard)
+
 VOLUME_FILE = os.path.join(DATA, "volume.json")
 
 
@@ -1347,14 +1440,27 @@ class Player(QObject):
                             ("PLAY PAUSE PLAYPAUSE p", "play")):
                 for key in keys.split():
                     f.write("%s script-message tvkey %s\n" % (key, k))
-        self.mpv = MpvProc(dict(self._common, vo="dmabuf-wayland,gpu", profile="fast", gpu_context="wayland",
-                                fullscreen=True, force_window="yes", input_conf=conf,
-                                title="TV Libre vidéo", osd_level=0, input_vo_keyboard=True,
-                                cursor_autohide="always", terminal=True, term_osd="no", term_status_msg="",
-                                msg_level="all=warn,vd=info,cplayer=warn"),
-                           os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "tvlibre-mpv.sock"))
+        if DRM_VIDEO:
+            # mpv tient l'écran (DRM) : ses images sont allouées par la sortie HDMI elle-même (mémoire basse), les
+            # images du décodeur aussi : aucune recopie impossible, aucun programme intermédiaire (29/11 : cage)
+            conn, mode = drm_output()
+            opts = dict(self._common, vo="gpu", gpu_context="drm", drm_connector=conn, drm_mode=mode,
+                        profile="fast", force_window="yes", osd_level=0, input_vo_keyboard=False,
+                        terminal=True, term_osd="no", term_status_msg="",
+                        msg_level="all=warn,vd=info,cplayer=warn")
+        else:
+            opts = dict(self._common, vo="dmabuf-wayland,gpu", profile="fast", gpu_context="wayland",
+                        fullscreen=True, force_window="yes", input_conf=conf,
+                        title="TV Libre vidéo", osd_level=0, input_vo_keyboard=True,
+                        cursor_autohide="always", terminal=True, term_osd="no", term_status_msg="",
+                        msg_level="all=warn,vd=info,cplayer=warn")
+        if os.environ.get("TVLIBRE_TEST_VO"):            # (essais hors du Pi)
+            for k in ("gpu_context", "drm_connector", "drm_mode", "audio_device", "hwdec"):
+                opts.pop(k, None)
+            opts["vo"], opts["ao"] = os.environ["TVLIBRE_TEST_VO"], "null"
+        self.mpv = MpvProc(opts, os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "tvlibre-mpv.sock"))
         t0 = time.time()
-        while time.time() - t0 < 8 and not self.mpv.get("display-names"):
+        while not DRM_VIDEO and time.time() - t0 < 8 and not self.mpv.get("display-names"):
             time.sleep(0.2)
         print("vidéo : mpv à part (%s), pid %s, sortie %s, écran %s après %.1f s" % (
             self.mpv.version, self.mpv.pid, self.mpv.get("current-vo"), self.mpv.get("display-names"),
@@ -1405,9 +1511,11 @@ class Player(QObject):
             os._exit(1)
         pos, url, it = self._pos, self._cur_url, self._item
         self._spawn_external()
-        if self.window is not None:                    # cage met la nouvelle fenêtre au-dessus : on remonte l'interface
+        if self.window is not None and not DRM_VIDEO:  # cage met la nouvelle fenêtre au-dessus : on remonte l'interface
             self.window.hide()
             self.window.showFullScreen()
+        if DRM_VIDEO and getattr(self, "overlay", None):
+            self.overlay.force()                        # l'interface est reposée sur le nouveau mpv
         if self._playing and url:
             self._lavf(it or {})
             if it and it.get("kind") == "live":
@@ -1813,7 +1921,8 @@ def main():
     from PySide6.QtQuick import QQuickWindow, QSGRendererInterface
     external = EXTERNAL_VIDEO and not args.demo
     if external:
-        wayland_screen()                                  # 1080p 50 Hz avant d'ouvrir la vidéo
+        if not DRM_VIDEO:
+            wayland_screen()                              # 1080p 50 Hz avant d'ouvrir la vidéo
         QQuickWindow.setDefaultAlphaBuffer(True)          # interface transparente : la vidéo de mpv se voit dessous
     elif not args.demo:
         QQuickWindow.setGraphicsApi(QSGRendererInterface.GraphicsApi.OpenGL)   # mpv dessine en OpenGL
@@ -1845,11 +1954,15 @@ def main():
     ctx.setContextProperty("remote", remote)
     ctx.setContextProperty("demoMode", args.demo)
     ctx.setContextProperty("externalVideo", external)
+    ctx.setContextProperty("offscreenUi", external and DRM_VIDEO)
     ctx.setContextProperty("startPage", args.page)
     engine.load(QUrl.fromLocalFile(os.path.join(HERE, "qml", "Main.qml")))
     if not engine.rootObjects():
         sys.exit("interface introuvable ou invalide")
     player.window = engine.rootObjects()[0]          # (remise au-dessus après une relance de mpv)
+    if external and DRM_VIDEO:
+        player.overlay = UiOverlay(player.window, player)
+        threading.Thread(target=evdev_keys, args=(remote.key.emit,), daemon=True).start()
 
     if args.shot:
         win = engine.rootObjects()[0]

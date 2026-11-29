@@ -5,7 +5,15 @@
 #   echo eglfs | sudo tee /etc/tvlibre/affichage && sudo systemctl restart tvlibre-tv
 APP="/opt/tvlibre-tv/venv/bin/python /opt/tvlibre-tv/tvlibre_tv.py"
 MODE=$(cat /etc/tvlibre/affichage 2>/dev/null)
-if [ "$MODE" != "eglfs" ] && command -v cage >/dev/null && command -v seatd-launch >/dev/null && command -v mpv >/dev/null; then
+# Par défaut (29/11) : mpv seul maître de l'écran, interface dessinée hors écran et posée par mpv au-dessus de la
+# vidéo. Autres modes : « cage » (gestionnaire d'écran), « eglfs » (Qt direct, mpv dessiné dedans).
+if [ "$MODE" != "eglfs" ] && [ "$MODE" != "cage" ] && command -v mpv >/dev/null; then
+  echo "affichage : mpv seul à l'écran, interface hors écran"
+  export TVLIBRE_VIDEO=drm QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software
+  export XDG_RUNTIME_DIR=/run/tvlibre-tv
+  exec $APP
+fi
+if [ "$MODE" = "cage" ] && command -v cage >/dev/null && command -v seatd-launch >/dev/null && command -v mpv >/dev/null; then
   echo "affichage : cage, vidéo par mpv à part"
   export TVLIBRE_VIDEO=processus
   export QT_QPA_PLATFORM=wayland QT_WAYLAND_DISABLE_WINDOWDECORATION=1
