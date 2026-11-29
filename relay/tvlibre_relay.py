@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.16.0"
+VERSION = "1.16.1"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -3123,6 +3123,12 @@ WantedBy=multi-user.target
         return bool(out.strip())
 
     def loop(self):
+        # Désactivé par défaut : au démarrage du Pi, uxplay (sortie kmssink) prenait la main sur l'écran avant l'app
+        # télé, qui ne pouvait plus rien afficher (29/11). Réactivation : touch /etc/tvlibre/airplay-actif
+        if not os.path.exists("/etc/tvlibre/airplay-actif"):
+            subprocess.run(["systemctl", "disable", "--now", "tvlibre-airplay.service"], capture_output=True, timeout=60)
+            self.state = "désactivé (à revoir : prenait l'écran)"
+            return
         time.sleep(90)                     # après l'installation de l'app télé
         try:
             ok = self.ensure()
