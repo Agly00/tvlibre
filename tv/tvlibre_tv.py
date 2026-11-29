@@ -1217,7 +1217,7 @@ class UiOverlay(QObject):
     def __init__(self, win, player):
         super().__init__()
         self.win, self.player = win, player
-        self.dirty, self.n = True, 0
+        self.dirty, self.n, self.grabbing, self.last, self.shown = True, 0, False, None, False
         self.paths = ["/dev/shm/tvlibre-ui-%d.bgra" % i for i in (0, 1)]
         win.afterRendering.connect(self._mark, Qt.DirectConnection)
         self.t = QTimer(self)
@@ -1225,10 +1225,11 @@ class UiOverlay(QObject):
         self.t.start(50)
 
     def _mark(self):
-        self.dirty = True
+        if not self.grabbing:               # (la capture elle-même redessine : ne pas boucler)
+            self.dirty = True
 
     def force(self):
-        self.dirty = True
+        self.dirty, self.last, self.shown = True, None, False
 
     def _push(self):
         if not self.dirty or not self.player.mpv:
@@ -1236,15 +1237,32 @@ class UiOverlay(QObject):
         self.dirty = False
         try:
             from PySide6.QtGui import QImage
-            img = self.win.grabWindow()
+            import zlib
+            self.grabbing = True
+            try:
+                img = self.win.grabWindow()
+            finally:
+                self.grabbing = False
             if img.format() != QImage.Format_ARGB32_Premultiplied:
                 img = img.convertToFormat(QImage.Format_ARGB32_Premultiplied)   # = BGRA prémultiplié
+            data = bytes(img.constBits())[: img.sizeInBytes()]
+            sig = zlib.crc32(data)
+            if sig == self.last:                # rien n'a changé à l'écran : mpv n'a rien à refaire
+                return
+            self.last = sig
+            if data.count(0) == len(data):      # interface entièrement transparente (lecture sans bandeau)
+                if self.shown:
+                    self.player.mpv.command("overlay-remove", 0)
+                    self.shown = False
+                return
             path = self.paths[self.n % 2]
             self.n += 1
             with open(path, "wb") as f:
-                f.write(bytes(img.constBits())[: img.sizeInBytes()])
+                f.write(data)
             self.player.mpv.command("overlay-add", 0, 0, 0, path, 0, "bgra", img.width(), img.height(),
                                     img.bytesPerLine())
+            self.shown = True
+            self.pushes = getattr(self, "pushes", 0) + 1
         except Exception as e:
             print("interface → mpv :", e, flush=True)
 
