@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.19.6"
+VERSION = "1.19.7"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -3486,10 +3486,101 @@ def dns_pin_loop():
         time.sleep(600)
 
 
+REBOOT_MARK = "/var/lib/tvlibre/dernier-redemarrage"
+POWER_PRESSES = []
+POWER_TAKEOVER = [0.0]
+
+
+def force_reboot(why, auto=False):
+    """Dernier recours : redémarrage complet du Raspberry. Automatique au plus une fois par heure
+    (pas de boucle de redémarrages) ; demandé à la télécommande, toujours exécuté."""
+    try:
+        if auto and time.time() - os.path.getmtime(REBOOT_MARK) < 3600:
+            log("redémarrage automatique évité (déjà un il y a moins d'une heure) :", why)
+            return False
+    except OSError:
+        pass
+    try:
+        os.makedirs(os.path.dirname(REBOOT_MARK), exist_ok=True)
+        with open(REBOOT_MARK, "w") as f:
+            f.write("%s %s\n" % (time.strftime("%d/%m %H:%M:%S"), why))
+    except OSError:
+        pass
+    log("REDÉMARRAGE DU RASPBERRY :", why)
+    subprocess.run(["sync"], capture_output=True, timeout=20)
+    subprocess.Popen(["systemctl", "reboot"])
+    return True
+
+
+def _app_alive(timeout=3):
+    try:
+        urllib.request.urlopen("http://127.0.0.1:8091/state", timeout=timeout).read()
+        return True
+    except Exception:
+        return False
+
+
+def remote_guard():
+    """La télécommande de la télé garde la main même quand l'app est plantée (lue ici, à côté de l'app) :
+    - une touche alors que l'app ne répond plus : app relancée ;
+    - Retour appuyé 8 fois en 5 s : redémarrage complet du Raspberry, quoi qu'il arrive."""
+    import glob
+    import struct
+    fmt = "llHHi"
+    size = struct.calcsize(fmt)
+    back = {1, 14, 158, 174, 128}
+    lock = threading.Lock()
+    presses = []
+    last_restart = [0.0]
+
+    def on_key(code):
+        now = time.time()
+        with lock:
+            if code in back:
+                presses.append(now)
+                del presses[:-8]
+                if len(presses) == 8 and now - presses[0] <= 5:
+                    presses.clear()
+                    threading.Thread(target=force_reboot, args=("Retour ×8 à la télécommande",), daemon=True).start()
+                    return
+            if now - last_restart[0] < 60:
+                return
+        if sh(["systemctl", "is-active", "tvlibre-tv.service"]) == "active" and not _app_alive(2):
+            if not _app_alive(4):
+                last_restart[0] = time.time()
+                log("télécommande de la télé : app figée, relancée")
+                subprocess.run(["systemctl", "restart", "tvlibre-tv.service"], capture_output=True, timeout=60)
+
+    def reader(path):
+        try:
+            f = open(path, "rb", buffering=0)
+        except OSError:
+            return
+        while True:
+            try:
+                data = f.read(size)
+            except OSError:
+                return
+            if len(data) < size:
+                return
+            _s, _u, typ, code, val = struct.unpack(fmt, data)
+            if typ == 1 and val == 1:
+                threading.Thread(target=on_key, args=(code,), daemon=True).start()
+
+    started = set()
+    while True:
+        for p in glob.glob("/dev/input/event*"):
+            if p not in started:
+                started.add(p)
+                threading.Thread(target=reader, args=(p,), daemon=True).start()
+        time.sleep(10)
+
+
 def tv_watchdog():
     """L'app télé ne répond plus pendant 30 s (figée) : relancée d'office"""
     time.sleep(120)
     misses = 0
+    restarts = []
     while True:
         time.sleep(10)
         if sh(["systemctl", "is-active", "tvlibre-tv.service"]) != "active":
@@ -3502,6 +3593,12 @@ def tv_watchdog():
             misses += 1
             if misses >= 3:
                 misses = 0
+                now = time.time()
+                restarts = [t for t in restarts if now - t < 600] + [now]
+                if len(restarts) >= 3:
+                    restarts = []
+                    if force_reboot("app figée malgré 2 relances en 10 min", auto=True):
+                        return
                 log("télé : app figée depuis 30 s, relancée")
                 subprocess.run(["systemctl", "restart", "tvlibre-tv.service"], capture_output=True, timeout=60)
                 time.sleep(60)
@@ -3784,13 +3881,28 @@ class Handler(BaseHTTPRequestHandler):
                 if act == "restart":
                     subprocess.run(["systemctl", "restart", "tvlibre-tv.service"], capture_output=True, timeout=60)
                     return self.js({"ok": True})
+                if act == "reboot":
+                    force_reboot("demandé depuis le téléphone")
+                    return self.js({"ok": True, "redemarrage": True})
+                # Allumer/Veille appuyés 5 fois en 15 s : redémarrage complet (sortie de secours sans nouveau bouton)
+                now = time.time()
+                POWER_PRESSES[:] = [t for t in POWER_PRESSES if now - t < 15] + [now]
+                if len(POWER_PRESSES) >= 5:
+                    POWER_PRESSES.clear()
+                    force_reboot("Allumer/Veille ×5 au téléphone")
+                    return self.js({"ok": True, "redemarrage": True})
                 if act in ("on", "off"):
                     try:
                         json.loads(urllib.request.urlopen("http://127.0.0.1:8091/state", timeout=3).read() or b"{}")
                         alive = True
                     except Exception:
                         alive = False
+                    if not alive and time.time() - POWER_TAKEOVER[0] < 120:
+                        # déjà relancée il y a moins de 2 min et toujours figée : redémarrage complet
+                        force_reboot("app toujours figée après une relance par la télécommande")
+                        return self.js({"ok": True, "redemarrage": True})
                     if not alive and sh(["systemctl", "is-active", "tvlibre-tv.service"]) == "active":
+                        POWER_TAKEOVER[0] = time.time()
                         # L'app ne répond plus : la télécommande reprend la main (relance ; en veille si demandé)
                         if act == "off":
                             os.makedirs("/root/.local/share/tvlibre-tv", exist_ok=True)
@@ -4289,6 +4401,7 @@ def main():
     threading.Thread(target=AIRPLAY_RX.loop, daemon=True).start()
     threading.Thread(target=DIAG.loop, daemon=True).start()
     threading.Thread(target=tv_watchdog, daemon=True).start()
+    threading.Thread(target=remote_guard, daemon=True).start()
     threading.Thread(target=dns_pin_loop, daemon=True).start()
     # Journaux gardés d'un démarrage à l'autre : après un plantage du Pi, on voit ce qui l'a précédé
     if not os.path.isdir("/var/log/journal"):
