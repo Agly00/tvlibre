@@ -15,7 +15,7 @@ Window {
     readonly property bool overlayNeeded: mode === "menu" || bannerVisible || player.paused || remote.updateReady
                                           || noticeText !== "" || remote.standby || !player.playing
     // (les coupures en série du 29/11 venaient de l'affichage direct, désactivé depuis dans run.sh)
-    onOverlayNeededChanged: if (externalVideo) visible = overlayNeeded
+    // (retrait de l'interface désactivé : coupures irrégulières, deux fois le 29/11, même sans affichage direct)
     title: "TV Libre"
 
     readonly property color bg: "#0e0e11"
