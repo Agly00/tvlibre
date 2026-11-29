@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.17.8"
+VERSION = "1.18.0"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -3172,6 +3172,195 @@ WantedBy=multi-user.target
 AIRPLAY_RX = AirPlayReceiver()
 
 
+# ---------------------------------------------------------------- boîte aux lettres de diagnostic (GitHub)
+# Claude dépose une demande dans le dépôt privé tvlibre-diag (requests/<id>.json) ; le relais la relève toutes les
+# 20 s, exécute une action de la liste fermée ci-dessous (jamais une commande libre) et dépose le résultat
+# (results/<id>.txt). Les incidents de la boîte noire y sont aussi envoyés d'eux-mêmes (incidents/), avec un état
+# général toutes les 30 min (etat.txt). Clé d'écriture créée sur le Pi (/etc/tvlibre/diag_key), limitée à ce dépôt.
+
+DIAG_REPO = os.environ.get("TVLIBRE_DIAG_REPO", "git@github.com:Agly00/tvlibre-diag.git")
+DIAG_KEY = os.environ.get("TVLIBRE_DIAG_KEY", "/etc/tvlibre/diag_key")
+DIAG_DIR = os.environ.get("TVLIBRE_DIAG_DIR", "/var/lib/tvlibre/diag-repo")
+MPV_SAFE_KEYS = {"drm-mode", "video-sync", "hwdec", "profile", "interpolation", "tscale", "video-sync-max-video-change",
+                 "demuxer-max-bytes", "demuxer-readahead-secs", "cache-secs", "hwdec-extra-frames", "deinterlace",
+                 "vd-lavc-threads", "audio-buffer", "drm-draw-plane", "drm-drmprime-video-plane", "gpu-hwdec-interop",
+                 "msg-level", "framedrop", "vd-lavc-dr", "opengl-swapinterval", "swapchain-depth", "af"}
+SAFE_VAL = re.compile(r"^[A-Za-z0-9@x.:=,_\-\[\]/+ ]{1,120}$")
+
+OUTPUT_PROBE = r"""
+import time,re,glob
+f=[p for p in glob.glob('/sys/kernel/debug/dri/*/state') if 'plane' in open(p).read()][0]
+last={};ch={};t0=time.time()
+while time.time()-t0<20:
+    for pl,fb in re.findall(r'plane\[\d+\]: (\S+)\n\tcrtc=\S+\n\tfb=(\d+)',open(f).read()):
+        if fb!='0' and last.get(pl)!=fb: ch.setdefault(pl,[]).append(time.time()); last[pl]=fb
+    time.sleep(0.004)
+for pl,ts in ch.items():
+    g=[b-a for a,b in zip(ts,ts[1:])]
+    if len(g)<5: continue
+    print(pl,'images/s %.1f'%(len(g)/20),'trous>80ms',sum(x>0.08 for x in g),'plus long %.0f ms'%(max(g)*1000))
+"""
+
+
+def mask_secrets(txt):
+    txt = re.sub(r"/(live|movie|series|timeshift)/[^/\s]+/[^/\s]+/", r"/\1/***/***/", txt)
+    return re.sub(r"(username|password)=[^&\s]+", r"\1=***", txt)
+
+
+class DiagMailbox:
+    def __init__(self):
+        self.state = "pas de clé"
+        self.sent = set()
+        self.last_status = 0
+
+    def git(self, *args, timeout=60):
+        env = dict(os.environ, GIT_SSH_COMMAND="ssh -i %s -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new "
+                                               "-o UserKnownHostsFile=/etc/tvlibre/diag_known_hosts" % DIAG_KEY)
+        r = subprocess.run(["git", "-C", DIAG_DIR] + list(args), capture_output=True, text=True, timeout=timeout, env=env)
+        return r.returncode, (r.stdout + r.stderr).strip()
+
+    def ensure(self):
+        if not shutil.which("git"):
+            subprocess.run(["apt-get", "install", "-y", "--no-install-recommends", "git"], capture_output=True, timeout=900)
+        if not os.path.exists(DIAG_KEY):
+            subprocess.run(["ssh-keygen", "-t", "ed25519", "-N", "", "-C", "tvlibre-pi", "-f", DIAG_KEY],
+                           capture_output=True, timeout=30)
+            log("diagnostic : clé créée (à ajouter au dépôt tvlibre-diag) : sudo cat %s.pub" % DIAG_KEY)
+        if not os.path.isdir(os.path.join(DIAG_DIR, ".git")):
+            os.makedirs(DIAG_DIR, exist_ok=True)
+            subprocess.run(["git", "init", "-q", "-b", "main", DIAG_DIR], capture_output=True, timeout=30)
+            self.git("remote", "add", "origin", DIAG_REPO)
+            self.git("config", "user.name", "Pi TV Libre")
+            self.git("config", "user.email", "pi@tvlibre.local")
+        rc, out = self.git("fetch", "-q", "origin")
+        if rc != 0:
+            self.state = "dépôt inaccessible (clé ajoutée au dépôt ?) : " + out[-120:]
+            return False
+        rc, _ = self.git("rev-parse", "--verify", "-q", "origin/main")
+        if rc == 0:
+            self.git("checkout", "-q", "-B", "main", "origin/main")
+            self.git("reset", "-q", "--hard", "origin/main")
+        self.state = "prêt"
+        return True
+
+    def run_action(self, req):
+        a = str(req.get("action", ""))
+        arg = req.get("arg")
+        if a == "tvdiag":
+            return sh(["/usr/local/bin/tvdiag"], timeout=90)
+        if a == "boitenoire":
+            return sh(["/usr/local/bin/boitenoire"], timeout=60)
+        if a == "boitenoire_detail":
+            return sh(["/usr/local/bin/boitenoire", "--detail", str(int(arg or 1))], timeout=60)
+        if a == "journal":
+            return sh(["journalctl", "-u", "tvlibre-tv", "--since", "-%d min" % min(120, int(arg or 10)), "--no-pager"],
+                      timeout=60)[-60000:]
+        if a == "journal_relais":
+            return sh(["journalctl", "-u", "tvlibre-relay", "--since", "-%d min" % min(120, int(arg or 10)),
+                       "--no-pager"], timeout=60)[-30000:]
+        if a == "dmesg":
+            return sh(["dmesg", "-T"], timeout=30)[-20000:]
+        if a == "etat":
+            return sh(["curl", "-s", "-m", "5", "http://127.0.0.1:8091/state"], timeout=10)
+        if a == "sonde":
+            return sh(["curl", "-s", "-m", "10", "http://127.0.0.1:8091/sonde/brut"], timeout=15)[-30000:]
+        if a == "mpv_prop" and re.match(r"^[a-z0-9\-/]{1,60}$", str(arg or "")):
+            q = json.dumps({"command": ["get_property", arg]}) + "\n"
+            try:
+                c = socket.socket(socket.AF_UNIX)
+                c.settimeout(3)
+                c.connect("/run/tvlibre-tv/tvlibre-mpv.sock")
+                c.sendall(q.encode())
+                return c.recv(65536).decode("utf-8", "replace")
+            except OSError as e:
+                return "erreur : %s" % e
+        if a == "releve_sortie":
+            return sh(["python3", "-c", OUTPUT_PROBE], timeout=40)
+        if a == "mire":
+            return sh(["curl", "-s", "-m", "5", "http://127.0.0.1:8091/mire"], timeout=10)
+        if a == "relancer_app":
+            subprocess.run(["systemctl", "restart", "tvlibre-tv"], capture_output=True, timeout=60)
+            return "app relancée"
+        if a == "mpv_conf":
+            lines = []
+            for k, v in (arg or {}).items():
+                if k not in MPV_SAFE_KEYS or not SAFE_VAL.match(str(v)):
+                    return "refusé : %s=%s (hors liste)" % (k, v)
+                lines.append("%s=%s" % (k, v))
+            with open("/etc/tvlibre/mpv.conf", "w") as f:
+                f.write("\n".join(lines) + "\n")
+            subprocess.run(["systemctl", "restart", "tvlibre-tv"], capture_output=True, timeout=60)
+            return "mpv.conf :\n" + "\n".join(lines) + "\napp relancée"
+        if a == "mpv_conf_suppr":
+            try:
+                os.remove("/etc/tvlibre/mpv.conf")
+            except OSError:
+                pass
+            subprocess.run(["systemctl", "restart", "tvlibre-tv"], capture_output=True, timeout=60)
+            return "mpv.conf supprimé, app relancée"
+        if a == "mise_a_jour":
+            subprocess.Popen(["/opt/tvlibre/update.sh", "--force"])
+            return "mise à jour lancée"
+        return "action inconnue : %s" % a
+
+    def cycle(self):
+        if not self.ensure():
+            return
+        changed = False
+        req_dir, res_dir, inc_dir = (os.path.join(DIAG_DIR, d) for d in ("requests", "results", "incidents"))
+        for d in (res_dir, inc_dir):
+            os.makedirs(d, exist_ok=True)
+        for p in sorted(glob.glob(os.path.join(req_dir, "*.json"))):
+            rid = os.path.basename(p)[:-5]
+            out_p = os.path.join(res_dir, rid + ".txt")
+            if os.path.exists(out_p):
+                continue
+            try:
+                req = json.load(open(p))
+                t0 = time.time()
+                out = self.run_action(req)
+                out = "action %s · %s · %.1f s\n\n%s" % (req.get("action"), time.strftime("%d/%m %H:%M:%S"),
+                                                         time.time() - t0, mask_secrets(out or ""))
+            except Exception as e:
+                out = "erreur : %s" % e
+            with open(out_p, "w") as f:
+                f.write(out)
+            changed = True
+        # incidents de la boîte noire, envoyés d'eux-mêmes
+        for p in sorted(glob.glob("/var/lib/tvlibre/boite-noire/*.json"))[-200:]:
+            dst = os.path.join(inc_dir, os.path.basename(p))
+            if not os.path.exists(dst):
+                try:
+                    shutil.copy(p, dst)
+                    changed = True
+                except OSError:
+                    pass
+        if time.time() - self.last_status > 1800:
+            self.last_status = time.time()
+            with open(os.path.join(DIAG_DIR, "etat.txt"), "w") as f:
+                f.write(mask_secrets(sh(["/usr/local/bin/tvdiag"], timeout=90)))
+            changed = True
+        if changed:
+            self.git("add", "-A")
+            self.git("commit", "-q", "-m", "Pi : résultats et incidents %s" % time.strftime("%d/%m %H:%M"))
+            rc, out = self.git("push", "-q", "origin", "HEAD:main")
+            if rc != 0:
+                self.git("pull", "-q", "--rebase", "origin", "main")
+                self.git("push", "-q", "origin", "HEAD:main")
+
+    def loop(self):
+        time.sleep(60)
+        while True:
+            try:
+                self.cycle()
+            except Exception as e:
+                self.state = "erreur : %s" % str(e)[:100]
+            time.sleep(20)
+
+
+DIAG = DiagMailbox()
+
+
 # ---------------------------------------------------------------- tvdiag : tout le diagnostic en une commande
 TVDIAG = r"""#!/bin/sh
 # tvdiag : état complet de TV Libre sur le Raspberry, à copier-coller tel quel (aucun identifiant IPTV)
@@ -3198,6 +3387,7 @@ echo "écrans noirs vus à la sortie (sonde, 15 min) : $(curl -s -m 10 http://12
 echo "--- affichage (cage / HDMI, 15 min) ---"
 journalctl -u tvlibre-tv --since "-15 min" --no-pager | grep -E "\[(ERROR|INFO)\] \[backend|drm|atomic|modeset|HDMI" | grep -v "Supported" | tail -10
 dmesg 2>/dev/null | grep -iE "vc4|hdmi" | tail -5
+echo "boîte aux lettres GitHub : clé $( [ -f /etc/tvlibre/diag_key.pub ] && cat /etc/tvlibre/diag_key.pub || echo 'pas encore créée')"
 echo "Export failed (15 min) : $(journalctl -u tvlibre-tv --since '-15 min' --no-pager | grep -c 'Export failed') · plantages : $(journalctl -u tvlibre-tv --since '-15 min' --no-pager | grep -cE 'SEGV|ABRT')"
 echo; echo "--- relais (journal, 15 min) ---"
 journalctl -u tvlibre-relay --since "-15 min" --no-pager -o short-iso | tail -15 | mask
@@ -3937,6 +4127,16 @@ def main():
     threading.Thread(target=updater, daemon=True).start()
     threading.Thread(target=TV_INSTALL.loop, daemon=True).start()
     threading.Thread(target=AIRPLAY_RX.loop, daemon=True).start()
+    threading.Thread(target=DIAG.loop, daemon=True).start()
+    # Journaux gardés d'un démarrage à l'autre : après un plantage du Pi, on voit ce qui l'a précédé
+    if not os.path.isdir("/var/log/journal"):
+        try:
+            os.makedirs("/var/log/journal", exist_ok=True)
+            subprocess.run(["systemd-tmpfiles", "--create", "--prefix", "/var/log/journal"], capture_output=True, timeout=30)
+            subprocess.run(["systemctl", "restart", "systemd-journald"], capture_output=True, timeout=30)
+            log("journaux : conservés d'un démarrage à l'autre")
+        except Exception as e:
+            log("journaux permanents : échec", e)
     install_tvdiag()
     srv = Server(("0.0.0.0", PORT), Handler)
     log("TV Libre relais %s sur le port %d" % (VERSION, PORT))
