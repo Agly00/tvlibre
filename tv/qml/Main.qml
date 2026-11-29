@@ -747,6 +747,32 @@ Window {
     }
     Timer { id: noticeTimer; interval: 4000; onTriggered: noticeText = "" }
 
+    // Volume : barre affichée 2,5 s à chaque Son +, Son − ou Muet
+    property int volLevel: 100
+    property bool volMuted: false
+    Connections {
+        target: remote
+        function onVolumeShown(v, m) { volLevel = v; volMuted = m; volBox.opacity = 1; volTimer.restart() }
+    }
+    Timer { id: volTimer; interval: 2500; onTriggered: volBox.opacity = 0 }
+    Rectangle {
+        id: volBox
+        z: 980; opacity: 0; visible: opacity > 0
+        Behavior on opacity { NumberAnimation { duration: 200 } }
+        anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 60
+        width: 460; height: 96; radius: 20; color: "#e0181820"
+        Row {
+            anchors.centerIn: parent; spacing: 24
+            Text { text: volMuted ? "Muet" : "Son"; color: fg; font.pixelSize: 30; width: 80; anchors.verticalCenter: parent.verticalCenter }
+            Rectangle {
+                width: 240; height: 14; radius: 7; color: "#40ffffff"; anchors.verticalCenter: parent.verticalCenter
+                Rectangle { width: parent.width * Math.min(1, volLevel / 130); height: parent.height; radius: 7
+                            color: volMuted ? "#80ffffff" : accent }
+            }
+            Text { text: volMuted ? "" : volLevel; color: fg; font.pixelSize: 30; width: 60; anchors.verticalCenter: parent.verticalCenter }
+        }
+    }
+
     // Mise à jour prête (le relais ne relance jamais l'app pendant une lecture)
     Rectangle {
         z: 990; visible: remote.updateReady && !remote.standby

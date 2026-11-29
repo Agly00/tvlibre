@@ -9,6 +9,9 @@ if [ "$MODE" != "eglfs" ] && command -v cage >/dev/null && command -v seatd-laun
   echo "affichage : cage, vidéo par mpv à part"
   export TVLIBRE_VIDEO=processus
   export QT_QPA_PLATFORM=wayland QT_WAYLAND_DISABLE_WINDOWDECORATION=1
+  # Interface dessinée par le processeur (tampons en mémoire partagée) : aucune image de la puce graphique à
+  # recopier pour la sortie HDMI (limitée au premier Go : « swiotlb buffer is full », noirs vus le 29/11)
+  export QT_QUICK_BACKEND=software
   export XDG_RUNTIME_DIR=/run/tvlibre-tv
   export WLR_LIBINPUT_NO_DEVICES=1
   # Pas d'affichage direct d'une fenêtre par la puce d'affichage (vc4) : chaque bascule entre image composée et image

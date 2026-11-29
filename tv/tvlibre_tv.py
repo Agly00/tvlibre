@@ -1051,10 +1051,15 @@ class MpvProc:
 
     def _watch(self):
         code = self.proc.wait()
-        print("mpv arrêté (code %s) : l'app redémarre" % code, flush=True)
         PROBE.write("erreur", detail="mpv arrêté (code %s)" % code)
+        cb = self.__dict__.get("on_death")
+        if cb:
+            print("mpv arrêté (code %s) : relancé sans arrêter l'app" % code, flush=True)
+            cb()
+            return
+        print("mpv arrêté (code %s) : l'app redémarre" % code, flush=True)
         time.sleep(0.5)
-        os._exit(1)            # cage se ferme avec l'app, systemd relance le tout (la fenêtre vidéo reste dessous)
+        os._exit(1)
 
     def _read(self):
         buf = b""
@@ -1186,9 +1191,32 @@ def wayland_screen():
         pass
 
 
+VOLUME_FILE = os.path.join(DATA, "volume.json")
+
+
+def load_volume():
+    """Volume gardé d'une lecture, d'une reconnexion et d'un redémarrage à l'autre"""
+    try:
+        v = json.load(open(VOLUME_FILE))
+        return {"volume": max(0.0, min(130.0, float(v.get("volume", 100)))), "mute": bool(v.get("mute"))}
+    except Exception:
+        return {"volume": 100.0, "mute": False}
+
+
+def save_volume(v):
+    try:
+        os.makedirs(DATA, exist_ok=True)
+        with open(VOLUME_FILE + ".tmp", "w") as f:
+            json.dump(v, f)
+        os.replace(VOLUME_FILE + ".tmp", VOLUME_FILE)
+    except OSError:
+        pass
+
+
 class Player(QObject):
     streamFailed = Signal()
     ended = Signal(str)
+    mpvDied = Signal()
     qualityLow = Signal()
     """Une seule lecture à la fois : le compte n'accepte qu'une connexion. Le relais est prévenu (/busy) pour que
     ses téléchargements de fond se mettent en pause pendant qu'on regarde."""
@@ -1217,58 +1245,26 @@ class Player(QObject):
                 network_timeout="20", user_agent=UA, stream_lavf_o=LAVF_VOD,
                 slang="fr,fre,fra", alang="fr,fre,fra",
                 keep_open="no", idle="yes", input_default_bindings=False, osc=False)
+        self._vol = load_volume()
+        self._deaths = []
+        self.window = None
+        if not demo:
+            common["volume"] = "%g" % self._vol["volume"]
+            common["mute"] = "yes" if self._vol["mute"] else "no"
+            # Volume égalisé : compresseur léger, sans retard du son (les pubs et chaînes trop fortes sont ramenées)
+            common["af"] = "lavfi=[acompressor=threshold=0.1:ratio=3:attack=20:release=300:makeup=2]"
+            self._common = common
         if not demo and self.external:
-            # Fenêtre vidéo à part, plein écran, sous l'interface (ouverte avant elle : cage empile les fenêtres)
-            # Touches de la télécommande quand l'interface est retirée : mpv les reçoit et les renvoie à l'app
-            conf = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "tvlibre-input.conf")
-            with open(conf, "w") as f:
-                for keys, k in (("UP", "up"), ("DOWN", "down"), ("LEFT", "left"), ("RIGHT", "right"),
-                                ("ENTER KP_ENTER SPACE", "ok"), ("ESC BS BACK", "back"), ("MENU HOME", "menu"),
-                                ("PLAY PAUSE PLAYPAUSE p", "play")):
-                    for key in keys.split():
-                        f.write("%s script-message tvkey %s\n" % (key, k))
-            self.mpv = MpvProc(dict(common, vo="gpu", profile="fast", gpu_context="wayland",
-                                    fullscreen=True, force_window="yes", input_conf=conf,
-                                    title="TV Libre vidéo", osd_level=0, input_vo_keyboard=True,
-                                    cursor_autohide="always", terminal=True, term_osd="no", term_status_msg="",
-                                    msg_level="all=warn,vd=info,cplayer=warn"),
-                               os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "tvlibre-mpv.sock"))
-            # Attendre que sa fenêtre soit à l'écran : l'interface, ouverte ensuite, passe au-dessus
-            t0 = time.time()
-            while time.time() - t0 < 8 and not self.mpv.get("display-names"):
-                time.sleep(0.2)
-            print("vidéo : mpv à part (%s), pid %s, écran %s après %.1f s" % (
-                self.mpv.version, self.mpv.pid, self.mpv.get("display-names"), time.time() - t0), flush=True)
+            self._spawn_external()
         elif not demo:
             import mpv
             self.mpv = mpv.MPV(
                 vo="libmpv", display_fps_override=screen_hz(),
                 log_handler=lambda lvl, comp, msg: print("[mpv]", comp, msg.strip()) if lvl in ("error", "warn") or "hardware decoding" in msg else None,
                 **common)
-        if not demo:
-            @self.mpv.property_observer("time-pos")
-            def _pos(_n, v):
-                self._pos = v or 0.0
-            @self.mpv.property_observer("duration")
-            def _dur(_n, v):
-                self._dur = v or 0.0
-            @self.mpv.property_observer("pause")
-            def _pause(_n, v):
-                self._paused = bool(v)
-
-            @self.mpv.event_callback("end-file")
-            def _end(ev):
-                try:
-                    reason = ev.data.reason if hasattr(ev, "data") else ev["event"]["reason"]
-                    err = getattr(ev.data, "error", None) if hasattr(ev, "data") else None
-                except Exception:
-                    reason, err = None, None
-                r = str(reason).lower()
-                if r.endswith("error") or reason == 4:
-                    self.ended.emit("erreur%s" % (" : %s" % err if err else ""))   # (fil de mpv : relayé au fil de l'interface)
-                elif r.endswith("eof") or reason == 0:
-                    self.ended.emit("fin du flux")
+            self._attach()
         self.ended.connect(self._on_end)
+        self.mpvDied.connect(self._respawn)
         self.streamFailed.connect(self._next_stream)
         self.qualityLow.connect(self._next_stream)
         PROBE.player = self
@@ -1338,6 +1334,99 @@ class Player(QObject):
         it = {"kind": "replay", "id": ch["id"], "name": "%s · %s" % (title, ch.get("name", "")), "start": start, "stop": stop,
               "logo": ch.get("logo", ""), "hue": ch.get("hue", 0.6)}
         self.play(it)
+
+    def _spawn_external(self):
+        """Fenêtre vidéo à part, plein écran, sous l'interface (ouverte avant elle : cage empile les fenêtres).
+        Sortie dmabuf-wayland : mpv remet à cage les images du décodeur, rangées dans la mémoire que la sortie HDMI
+        sait lire (sous 1 Go). Avec la sortie gpu, les images faites par la puce graphique pouvaient être au-dessus :
+        recopie impossible (« swiotlb buffer is full »), image non affichée, d'où les noirs (boîte noire, 29/11)."""
+        conf = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "tvlibre-input.conf")
+        with open(conf, "w") as f:
+            for keys, k in (("UP", "up"), ("DOWN", "down"), ("LEFT", "left"), ("RIGHT", "right"),
+                            ("ENTER KP_ENTER SPACE", "ok"), ("ESC BS", "back"), ("MENU HOME", "menu"),
+                            ("PLAY PAUSE PLAYPAUSE p", "play")):
+                for key in keys.split():
+                    f.write("%s script-message tvkey %s\n" % (key, k))
+        self.mpv = MpvProc(dict(self._common, vo="dmabuf-wayland,gpu", profile="fast", gpu_context="wayland",
+                                fullscreen=True, force_window="yes", input_conf=conf,
+                                title="TV Libre vidéo", osd_level=0, input_vo_keyboard=True,
+                                cursor_autohide="always", terminal=True, term_osd="no", term_status_msg="",
+                                msg_level="all=warn,vd=info,cplayer=warn"),
+                           os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "tvlibre-mpv.sock"))
+        t0 = time.time()
+        while time.time() - t0 < 8 and not self.mpv.get("display-names"):
+            time.sleep(0.2)
+        print("vidéo : mpv à part (%s), pid %s, sortie %s, écran %s après %.1f s" % (
+            self.mpv.version, self.mpv.pid, self.mpv.get("current-vo"), self.mpv.get("display-names"),
+            time.time() - t0), flush=True)
+        self.mpv.__dict__["on_death"] = self.mpvDied.emit
+        self._attach()
+        for fn in getattr(self, "_key_cbs", []):
+            self.mpv.event_callback("tvkey")(fn)
+
+    def on_mpv_key(self, fn):
+        self.__dict__.setdefault("_key_cbs", []).append(fn)
+        if self.mpv is not None and self.external:
+            self.mpv.event_callback("tvkey")(fn)
+
+    def _attach(self):
+        @self.mpv.property_observer("time-pos")
+        def _pos(_n, v):
+            self._pos = v or 0.0
+
+        @self.mpv.property_observer("duration")
+        def _dur(_n, v):
+            self._dur = v or 0.0
+
+        @self.mpv.property_observer("pause")
+        def _pause(_n, v):
+            self._paused = bool(v)
+
+        @self.mpv.event_callback("end-file")
+        def _end(ev):
+            try:
+                reason = ev.data.reason if hasattr(ev, "data") else ev["event"]["reason"]
+                err = getattr(ev.data, "error", None) if hasattr(ev, "data") else None
+            except Exception:
+                reason, err = None, None
+            r = str(reason).lower()
+            if r.endswith("error") or reason == 4:
+                self.ended.emit("erreur%s" % (" : %s" % err if err else ""))   # (fil de mpv : relayé au fil de l'interface)
+            elif r.endswith("eof") or reason == 0:
+                self.ended.emit("fin du flux")
+
+    def _respawn(self):
+        """mpv s'est arrêté : relancé (environ 2 s), l'interface remise au-dessus, la lecture reprise au même point.
+        Au-delà de 3 arrêts par minute, l'app entière redémarre."""
+        now = time.time()
+        self._deaths = [t for t in self._deaths if now - t < 60] + [now]
+        if len(self._deaths) > 3:
+            print("mpv s'arrête en boucle : l'app redémarre", flush=True)
+            os._exit(1)
+        pos, url, it = self._pos, self._cur_url, self._item
+        self._spawn_external()
+        if self.window is not None:                    # cage met la nouvelle fenêtre au-dessus : on remonte l'interface
+            self.window.hide()
+            self.window.showFullScreen()
+        if self._playing and url:
+            self._lavf(it or {})
+            if it and it.get("kind") == "live":
+                self.mpv.play(url)
+            else:
+                self.mpv.loadfile(url, start="%.1f" % max(0.0, pos - 2))
+        PROBE.event("mpv relancé", pos=round(pos, 1))
+
+    def set_volume(self, volume=None, mute=None):
+        if not self.mpv:
+            return self._vol
+        if volume is not None:
+            self.mpv.volume = max(0, min(130, volume))
+            self.mpv.mute = False
+        if mute is not None:
+            self.mpv.mute = mute
+        self._vol = {"volume": float(self.mpv.volume or 0), "mute": bool(self.mpv.mute)}
+        save_volume(self._vol)
+        return self._vol
 
     def _on_end(self, why):
         """Fin de lecture inattendue. Direct : le serveur coupe régulièrement la connexion, on se reconnecte au même flux
@@ -1508,6 +1597,7 @@ class Remote(QObject):
     STANDBY_FILE = os.path.join(DATA, "veille")
 
     updateChanged = Signal()
+    volumeShown = Signal(int, bool)
     VERSION_FILE = os.path.join(HERE, ".version")          # écrit par le relais après chaque copie de l'app
 
     def __init__(self):
@@ -1584,6 +1674,24 @@ class Remote(QObject):
             threading.Thread(target=_sh, args=(["cec-ctl", "-d", d, "--to", "0"] + list(args),), kwargs={"timeout": 8},
                              daemon=True).start()
 
+    @staticmethod
+    def _cec_off():
+        """Éteindre la télé : les LG n'obéissent qu'à la source active. Le Pi se déclare source active (comme
+        l'Apple TV), puis demande la veille à la télé et en diffusion générale ; réponses notées par la sonde."""
+        import glob
+        for d in sorted(glob.glob("/dev/cec*")):
+            pa = _sh(["cec-ctl", "-d", d, "--phys-addr"], timeout=8) or ""
+            m = re.search(r"(\d+\.\d+\.\d+\.\d+)", pa)
+            if not m or m.group(1) == "15.15.15.15" or m.group(1) == "f.f.f.f":
+                continue                                    # prise sans télé
+            out = []
+            out.append(_sh(["cec-ctl", "-d", d, "--active-source", "phys-addr=" + m.group(1)], timeout=8))
+            time.sleep(0.3)
+            out.append(_sh(["cec-ctl", "-d", d, "--to", "0", "--standby"], timeout=8))
+            out.append(_sh(["cec-ctl", "-d", d, "--to", "15", "--standby"], timeout=8))
+            PROBE.write("veille télé (HDMI-CEC)", prise=d, adresse=m.group(1),
+                        retour=" | ".join((o or "").strip().splitlines()[-1][:80] if o else "" for o in out))
+
     def set_standby(self, on):
         if on == self._standby:
             return
@@ -1598,7 +1706,7 @@ class Remote(QObject):
             pass
         if on:
             self.stopRequest.emit()
-            self._cec("--standby")
+            threading.Thread(target=self._cec_off, daemon=True).start()
             PROBE.write("veille")
         else:
             self.awake_since = time.time()
@@ -1631,12 +1739,11 @@ def serve_remote(remote, player, port=8091):
             if u.path == "/key" and q.get("k") in ("volup", "voldown", "mute") and player.mpv:
                 k = q["k"]
                 if k == "mute":
-                    player.mpv.mute = not player.mpv.mute
+                    v = player.set_volume(mute=not player.mpv.mute)
                 else:
-                    v = float(player.mpv.volume or 100) + (5 if k == "volup" else -5)
-                    player.mpv.volume = max(0, min(130, v))
-                    player.mpv.mute = False
-                return self.reply(200, {"ok": True, "volume": player.mpv.volume, "muet": player.mpv.mute})
+                    v = player.set_volume(volume=float(player.mpv.volume or 100) + (5 if k == "volup" else -5))
+                remote.volumeShown.emit(int(round(v["volume"])), v["mute"])     # barre de volume à l'écran
+                return self.reply(200, {"ok": True, "volume": v["volume"], "muet": v["mute"]})
             if u.path == "/search":
                 remote.searchRequest.emit(q.get("q", "")[:80])
                 return self.reply(200, {"ok": True})
@@ -1722,7 +1829,7 @@ def main():
     remote = Remote()
     remote.player = player
     if player.external:
-        player.mpv.event_callback("tvkey")(lambda k: remote.key.emit(k))
+        player.on_mpv_key(lambda k: remote.key.emit(k))
     remote.reload.connect(catalog.reapply)
     if not args.shot:
         serve_remote(remote, player)
@@ -1742,6 +1849,7 @@ def main():
     engine.load(QUrl.fromLocalFile(os.path.join(HERE, "qml", "Main.qml")))
     if not engine.rootObjects():
         sys.exit("interface introuvable ou invalide")
+    player.window = engine.rootObjects()[0]          # (remise au-dessus après une relance de mpv)
 
     if args.shot:
         win = engine.rootObjects()[0]

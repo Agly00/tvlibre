@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.15.0"
+VERSION = "1.16.0"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -3451,9 +3451,11 @@ class Handler(BaseHTTPRequestHandler):
                             st = json.loads(urllib.request.urlopen("http://127.0.0.1:8091/state", timeout=3).read() or b"{}")
                         except Exception:
                             st = {}
-                        if st and not st.get("standby"):
+                        if st and not st.get("standby") and not st.get("playing"):
                             subprocess.run(["systemctl", "restart", "tvlibre-tv.service"], capture_output=True, timeout=60)
                             log("télé relancée depuis la télécommande")
+                        elif st.get("playing"):
+                            log("« Allumer » pendant une lecture : pas de relance")
                 if act in ("on", "off"):
                     for _ in range(20):
                         try:
