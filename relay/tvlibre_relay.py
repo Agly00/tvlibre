@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.14.3"
+VERSION = "1.15.0"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -2705,6 +2705,23 @@ TV_APT = ["libmpv2", "python3-venv", "cec-utils", "v4l-utils", "libegl1", "libgl
           "cage", "seatd", "wlr-randr", "mpv", "qt6-wayland",
           "grim"]          # sonde de sortie : capture de l'image envoyée à la télé
 
+BLACKBOX_UNIT = """[Unit]
+Description=TV Libre : boîte noire de l'affichage
+After=tvlibre-tv.service
+
+[Service]
+Environment=QT_QPA_PLATFORM=offscreen
+ExecStart=/opt/tvlibre-tv/venv/bin/python /opt/tvlibre-tv/boite_noire.py
+Restart=always
+RestartSec=5
+Nice=5
+CPUQuota=40%
+MemoryMax=300M
+
+[Install]
+WantedBy=multi-user.target
+"""
+
 TV_UNIT = """[Unit]
 Description=TV Libre sur la télé (HDMI)
 After=network-online.target tvlibre-relay.service systemd-user-sessions.service seatd.service
@@ -2923,6 +2940,28 @@ class TvInstaller:
                 miss.add(exe + " (sans lui : ancien affichage direct)")
         self.note("bibliothèques manquantes pour l'écran : " + ", ".join(sorted(miss)) if miss else "bibliothèques de l'écran : toutes présentes")
 
+    def ensure_blackbox(self, restart):
+        """Boîte noire de l'affichage : service à part, enregistre en continu et note chaque coupure à la sortie"""
+        unit = "/etc/systemd/system/tvlibre-boite-noire.service"
+        cur = open(unit).read() if os.path.exists(unit) else None
+        if cur != BLACKBOX_UNIT:
+            with open(unit, "w") as f:
+                f.write(BLACKBOX_UNIT)
+            subprocess.run(["systemctl", "daemon-reload"], capture_output=True, timeout=60)
+            subprocess.run(["systemctl", "enable", "tvlibre-boite-noire.service"], capture_output=True, timeout=60)
+            restart = True
+        try:
+            w = "/usr/local/bin/boitenoire"
+            txt = "#!/bin/sh\nexec /opt/tvlibre-tv/venv/bin/python /opt/tvlibre-tv/boite_noire.py --resume \"$@\"\n"
+            if not os.path.exists(w) or open(w).read() != txt:
+                with open(w, "w") as f:
+                    f.write(txt)
+                os.chmod(w, 0o755)
+        except OSError:
+            pass
+        if restart or sh(["systemctl", "is-active", "tvlibre-boite-noire.service"]) != "active":
+            subprocess.run(["systemctl", "restart", "tvlibre-boite-noire.service"], capture_output=True, timeout=60)
+
     def ensure_service(self, start):
         changed = False
         os.makedirs("/etc/tvlibre", exist_ok=True)
@@ -2943,6 +2982,10 @@ class TvInstaller:
         if sh(["systemctl", "is-enabled", "tvlibre-tv.service"]) != "enabled":
             subprocess.run(["systemctl", "enable", "tvlibre-tv.service"], capture_output=True, timeout=60)
             self.note("lancement au démarrage activé")
+        try:
+            self.ensure_blackbox(restart=start or changed)
+        except Exception as e:
+            self.note("boîte noire : %s" % e)
         playing = time.time() < Sessions.remote_busy_until or AIRPLAY_RX.active    # (AirPlay : écran prêté)
         if (start or changed) and not playing:
             subprocess.run(["systemctl", "restart", "tvlibre-tv.service"], capture_output=True, timeout=60)
@@ -3144,6 +3187,7 @@ curl -s -m 10 http://127.0.0.1:8091/sonde/brut | grep -vE '"ev": "(mesure)"' | t
 curl -s -m 10 http://127.0.0.1:8091/sonde/brut | grep '"ev": "mesure"' | tail -3 | cut -c1-400
 echo; echo "--- app télé (journal, 15 min) ---"
 journalctl -u tvlibre-tv --since "-15 min" --no-pager -o short-iso | grep -v cec-ctl | grep -vE "Export failed|libcuda" | tail -25 | mask
+echo; echo "--- boîte noire ($(systemctl is-active tvlibre-boite-noire)) ---"; /usr/local/bin/boitenoire 2>&1 | head -14
 echo "écrans noirs vus à la sortie (sonde, 15 min) : $(curl -s -m 10 http://127.0.0.1:8091/sonde/brut | grep '"écran noir"' | awk -v t=$(($(date +%s)-900)) -F'"t": ' '{split($2,a,","); if (a[1]>t) n++} END{print n+0}')"
 echo "--- affichage (cage / HDMI, 15 min) ---"
 journalctl -u tvlibre-tv --since "-15 min" --no-pager | grep -E "\[(ERROR|INFO)\] \[backend|drm|atomic|modeset|HDMI" | grep -v "Supported" | tail -10

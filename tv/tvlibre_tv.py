@@ -560,8 +560,7 @@ class Probe:
         os.makedirs(SONDE, exist_ok=True)
         self._purge()
         threading.Thread(target=self._loop, daemon=True).start()
-        if EXTERNAL_VIDEO:
-            threading.Thread(target=self._screen_loop, daemon=True).start()
+        # (capture de la sortie : faite désormais par la boîte noire, service à part)
 
     # -- écriture --
     def write(self, _ev, **kw):
