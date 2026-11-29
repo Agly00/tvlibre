@@ -1374,7 +1374,7 @@ def evdev_keys(emit):
 
 def _proxy_snapshot():
     try:
-        from vodproxy import PROXY
+        from vodproxy import CLIENT as PROXY
         return PROXY.snapshot()
     except Exception:
         return None
@@ -1508,13 +1508,13 @@ class Player(QObject):
         PROBE.begin(it, start, url or "")
         if url and self.external and it["kind"] in ("movie", "episode"):
             # Films et séries par l'intermédiaire local (réserve en avance, une seule connexion, reprise exacte)
-            from vodproxy import PROXY
+            from vodproxy import CLIENT as PROXY
             PROXY.start(log=lambda *a: print(*a, flush=True))
             ext = (url.rsplit(".", 1)[-1] if "." in url.rsplit("/", 1)[-1] else "mkv")[:5]
             url = PROXY.open(url, UA, ext)
         else:
             try:
-                from vodproxy import PROXY
+                from vodproxy import CLIENT as PROXY
                 PROXY.close()                       # (direct : la connexion du film précédent est libérée)
             except Exception:
                 pass
@@ -1727,7 +1727,7 @@ class Player(QObject):
     @Slot()
     def stop(self):
         try:
-            from vodproxy import PROXY
+            from vodproxy import CLIENT as PROXY
             PROXY.close()                           # connexion au serveur libérée tout de suite
         except Exception:
             pass

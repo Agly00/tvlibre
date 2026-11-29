@@ -14,6 +14,10 @@ Une lecture loin de la réserve (index en fin de fichier, saut) est servie par l
 la réserve déjà chargée n'est pas jetée tant qu'elle reste proche d'une lecture récente."""
 
 import collections
+import json
+import os
+import subprocess
+import sys
 import http.client
 import http.server
 import socketserver
@@ -297,7 +301,28 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         self._serve(head=False)
 
+    def _ctl(self):
+        """Commandes de l'app télé (programme à part depuis le 29/11 : l'interface ne partage plus le processeur)"""
+        u = urllib.parse.urlsplit(self.path)
+        q = dict(urllib.parse.parse_qsl(u.query))
+        if u.path == "/ctl/open":
+            body = PROXY.open(q.get("url", ""), q.get("ua", ""), q.get("ext", "mkv"))
+        elif u.path == "/ctl/close":
+            PROXY.close()
+            body = "ok"
+        elif u.path == "/ctl/snapshot":
+            body = json.dumps(PROXY.snapshot())
+        else:
+            body = "ok"
+        data = body.encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
     def _serve(self, head):
+        if self.path.startswith("/ctl/"):
+            return self._ctl()
         tok = self.path.split("/")[-1].split(".")[0]
         film = PROXY.films.get(tok)
         if film is None:
@@ -384,3 +409,70 @@ class VodProxy:
 
 
 PROXY = VodProxy()
+
+
+class ProxyClient:
+    """Côté app télé : l'intermédiaire tourne dans son propre programme (python3 vodproxy.py), lancé à la première
+    demande et relancé s'il s'arrête ; mêmes appels que PROXY (start, open, close, snapshot)."""
+    def __init__(self):
+        self.proc = None
+        self.log = print
+        self.lock = threading.Lock()
+
+    def _get(self, path, timeout):
+        return urllib.request.urlopen("http://127.0.0.1:%d%s" % (PORT, path), timeout=timeout).read().decode()
+
+    def _alive(self):
+        try:
+            return self._get("/ctl/ping", 1) == "ok"
+        except Exception:
+            return False
+
+    def start(self, log=print):
+        self.log = log
+        with self.lock:
+            if self._alive():
+                return
+            self.proc = subprocess.Popen([sys.executable, os.path.abspath(__file__), str(os.getpid())],
+                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+            threading.Thread(target=self._forward, args=(self.proc,), daemon=True).start()
+            for _ in range(50):
+                if self._alive():
+                    return
+                time.sleep(0.1)
+
+    def _forward(self, proc):
+        for line in proc.stdout:
+            self.log(line.rstrip())
+
+    def open(self, url, ua, ext="mkv"):
+        self.start(self.log)
+        q = urllib.parse.urlencode({"url": url, "ua": ua, "ext": ext or "mkv"})
+        return self._get("/ctl/open?" + q, 10)
+
+    def close(self):
+        if self.proc is None and not self._alive():
+            return
+        try:
+            self._get("/ctl/close", 2)
+        except Exception:
+            pass
+
+    def snapshot(self):
+        try:
+            return json.loads(self._get("/ctl/snapshot", 1))
+        except Exception:
+            return None
+
+
+CLIENT = ProxyClient()
+
+
+if __name__ == "__main__":
+    # Programme à part : s'arrête avec l'app télé qui l'a lancé
+    parent = int(sys.argv[1]) if len(sys.argv) > 1 else None
+    PROXY.start(log=lambda *a: print(*a, flush=True))
+    while True:
+        time.sleep(2)
+        if parent and os.getppid() != parent:
+            os._exit(0)
