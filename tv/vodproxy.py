@@ -169,9 +169,9 @@ class Film:
             cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
             conn = cls(u.hostname, u.port, timeout=CONNECT_S)
             path = (u.path or "/") + ("?" + u.query if u.query else "")
-            conn.request("GET", path, headers={"User-Agent": self.ua, "Range": "bytes=%d-" % start,
-                                               "Connection": "close"})
-            r = conn.getresponse()
+            conn.request("GET", path, headers={"User-Agent": self.ua, "Range": "bytes=%d-" % start})
+            sock = conn.sock           # (gardée : quand le serveur annonce « Connection: close », http.client
+            r = conn.getresponse()     #  la détache de la connexion après la réponse)
             if r.status in (301, 302, 303, 307, 308) and r.getheader("Location"):
                 url = urllib.parse.urljoin(url, r.getheader("Location"))
                 conn.close()
@@ -179,7 +179,7 @@ class Film:
             if r.status >= 400:
                 conn.close()
                 raise IOError("HTTP %d" % r.status)
-            conn.sock.settimeout(SILENT_S)
+            sock.settimeout(SILENT_S)
             r.headers = r.msg
             return r
         raise IOError("trop de redirections")
