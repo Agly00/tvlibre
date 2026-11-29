@@ -185,12 +185,30 @@ def mpv_window_luma():
 
 
 def mpv_loop():
+    """mpv interrogé 10 fois/s ; le temps de réponse est lui-même mesuré : quand toute la lecture se fige (son et
+    image, vu le 29/11), mpv ne répond plus, et c'est ce silence qui est noté (avant, il passait inaperçu)."""
     prev = None
+    stalled_since = None
     while True:
         time.sleep(0.1)
+        t0 = now()
         d = MPV.get(MPV_PROPS)
+        lat = now() - t0
+        playing = mpv_state.get("idle-active") is False and not mpv_state.get("pause")
+        if (d is None or lat > 0.25) and playing and os.path.exists(os.path.join(RUN, "tvlibre-mpv.sock")):
+            if stalled_since is None:
+                stalled_since = t0
+                push("mpv sans réponse", {"latence_ms": round(lat * 1000)})
+            continue
+        if stalled_since is not None:
+            dur = now() - stalled_since
+            push("mpv répond de nouveau", {"duree_s": round(dur, 2)})
+            if dur >= 0.3:
+                trigger("lecture figée (mpv ne répondait plus)", duree_s=round(dur, 2), pos=mpv_state.get("time-pos"))
+            stalled_since = None
         if d is None:
             continue
+        d["latence_ms"] = round(lat * 1000)
         mpv_state.clear()
         mpv_state.update(d)
         push("mpv", d)
@@ -408,7 +426,8 @@ def summary(detail=None):
         aa = i.get("avant_apres", [])
         before = [d for dt, k, d in aa if k == "mpv" and -3 <= dt < 0]
         net = [d.get("ko_par_s", 0) for dt, k, d in aa if k == "reseau" and -3 <= dt < 0]
-        dur = [d.get("duree_s") for dt, k, d in aa if k == "fin écran noir" and dt >= 0]
+        dur = [d.get("duree_s") for dt, k, d in aa if k == "fin écran noir" and dt >= 0] or \
+              ([i["info"]["duree_s"]] if "duree_s" in i.get("info", {}) else [])
         jet = (before[-1].get("frame-drop-count", 0) - before[0].get("frame-drop-count", 0)) if len(before) > 1 else None
         alerts = [d for dt, k, d in aa if k == "journal" and -5 <= dt <= 2 and LOG_ALERT.search(d)]
         sysd = [d for dt, k, d in aa if k == "systeme" and dt < 0]
