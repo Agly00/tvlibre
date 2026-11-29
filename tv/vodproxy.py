@@ -156,7 +156,9 @@ class Film:
                     self.stats["relances_muettes"] += 1
                 self.log("films : connexion interrompue (%s), reprise dans %.0f s" % (str(e)[:80], backoff))
                 time.sleep(backoff)
-                backoff = min(30.0, backoff * 2)
+                # (attente courte : avec 30 s, une fois le serveur revenu, le film restait figé jusqu'à 30 s de plus,
+                #  vu le 29/11 à 22:10 ; le silence de 12 s espace déjà les essais)
+                backoff = min(5.0, backoff * 2)
             with self.cond:
                 self.conn_pos = None
             time.sleep(0.5)                      # (le serveur voit la fermeture avant la connexion suivante)
