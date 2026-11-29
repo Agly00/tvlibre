@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.19.1"
+VERSION = "1.19.2"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -3361,6 +3361,93 @@ class DiagMailbox:
 DIAG = DiagMailbox()
 
 
+# ---------------------------------------------------------------- DNS épinglé du serveur IPTV
+# Comme le « DNS intégré » de l'app iPhone : l'adresse IP du serveur est retenue et écrite dans /etc/hosts.
+# Le 29/11, la résolution de nom tombait par moments (« Temporary failure in name resolution ») : connexions du
+# film refusées, réserve vidée. L'IP est relue toutes les 10 min par une requête DNS directe (qui ne passe pas par
+# /etc/hosts) ; si le DNS ne répond pas, la dernière IP connue reste en place.
+
+HOSTS_MARK = "# tvlibre-dns"
+
+
+def _dns_query(host, server, timeout=3):
+    tid = int(time.time() * 1000) & 0xFFFF
+    q = struct.pack(">HHHHHH", tid, 0x0100, 1, 0, 0, 0)
+    for part in host.split("."):
+        q += bytes([len(part)]) + part.encode()
+    q += b"\x00" + struct.pack(">HH", 1, 1)
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(timeout)
+    try:
+        s.sendto(q, (server, 53))
+        data = s.recv(2048)
+    finally:
+        s.close()
+    an = struct.unpack(">H", data[6:8])[0]
+    i = 12
+    while data[i] != 0:                      # question
+        i += data[i] + 1
+    i += 5
+    ips = []
+    for _ in range(an):
+        if data[i] & 0xC0 == 0xC0:
+            i += 2
+        else:
+            while data[i] != 0:
+                i += data[i] + 1
+            i += 1
+        typ, _cls, _ttl, ln = struct.unpack(">HHIH", data[i:i + 10])
+        i += 10
+        if typ == 1 and ln == 4:
+            ips.append(".".join(str(b) for b in data[i:i + 4]))
+        i += ln
+    return ips
+
+
+def _resolvers():
+    out = []
+    try:
+        for line in open("/etc/resolv.conf"):
+            if line.startswith("nameserver"):
+                ip = line.split()[1]
+                if re.match(r"^\d+\.\d+\.\d+\.\d+$", ip) and not ip.startswith("127."):
+                    out.append(ip)
+    except OSError:
+        pass
+    return out + ["103.86.96.100", "103.86.99.100", "1.1.1.1"]     # (DNS NordVPN, puis Cloudflare)
+
+
+def dns_pin_loop():
+    time.sleep(30)
+    while True:
+        try:
+            cfg = json.load(open("/etc/tvlibre/tv.json"))
+            host = urllib.parse.urlparse(cfg.get("server", "")).hostname
+            if host and not re.match(r"^\d+\.\d+\.\d+\.\d+$", host):
+                ips = []
+                for srv in _resolvers():
+                    try:
+                        ips = _dns_query(host, srv)
+                        if ips:
+                            break
+                    except Exception:
+                        continue
+                if ips:
+                    lines = [l for l in open("/etc/hosts").read().splitlines() if HOSTS_MARK not in l]
+                    lines.append("%s %s %s" % (ips[0], host, HOSTS_MARK))
+                    new = "\n".join(lines) + "\n"
+                    if new != open("/etc/hosts").read():
+                        with open("/etc/hosts.tvlibre", "w") as f:
+                            f.write(new)
+                        os.replace("/etc/hosts.tvlibre", "/etc/hosts")
+                        log("DNS : serveur épinglé sur %s" % ips[0])
+                else:
+                    log("DNS : aucune réponse, dernière adresse connue gardée")
+        except Exception as e:
+            log("DNS épinglé : %s" % e)
+        time.sleep(600)
+
+
 def tv_watchdog():
     """L'app télé ne répond plus pendant 30 s (figée) : relancée d'office"""
     time.sleep(120)
@@ -4164,6 +4251,7 @@ def main():
     threading.Thread(target=AIRPLAY_RX.loop, daemon=True).start()
     threading.Thread(target=DIAG.loop, daemon=True).start()
     threading.Thread(target=tv_watchdog, daemon=True).start()
+    threading.Thread(target=dns_pin_loop, daemon=True).start()
     # Journaux gardés d'un démarrage à l'autre : après un plantage du Pi, on voit ce qui l'a précédé
     if not os.path.isdir("/var/log/journal"):
         try:
