@@ -1234,9 +1234,23 @@ class UiOverlay(QObject):
     def _push(self):
         if not self.player.mpv:
             return
-        # Lecture sans rien à montrer par-dessus (ni menu, ni bandeau, ni volume) : aucun calque d'interface,
-        # la vidéo est seule à l'écran (décidé par l'état de l'interface, pas par l'analyse de l'image)
-        if not self.win.property("overlayNeeded"):
+        # Taille de l'interface = taille d'affichage de mpv (720p ou 1080p) : sinon seul un quart apparaissait
+        now = time.time()
+        if now - getattr(self, "_osd_at", 0) > 3:
+            self._osd_at = now
+            w, h = self.player.mpv.get("osd-width"), self.player.mpv.get("osd-height")
+            if w and h and (w, h) != (self.win.width(), self.win.height()):
+                self.win.setWidth(int(w))
+                self.win.setHeight(int(h))
+                self.dirty, self.last = True, None
+        needed = bool(self.win.property("overlayNeeded"))
+        # Vidéo réduite vers le haut tant que le bandeau ou le volume doivent se voir dessous
+        margin = 0.26 if (needed and self.player._playing) else 0.0
+        if margin != getattr(self, "_margin", None):
+            self._margin = margin
+            self.player.mpv.command("set", "video-margin-ratio-bottom", "%g" % margin)
+        # Lecture sans rien à montrer (ni menu, ni bandeau, ni volume) : aucun calque d'interface
+        if not needed:
             if self.shown:
                 self.player.mpv.command("overlay-remove", 0)
                 self.shown, self.last = False, None
@@ -1480,8 +1494,11 @@ class Player(QObject):
                         # sortie HDMI (y compris le format SAND du HEVC, que la puce graphique ne sait pas lire
                         # vite : 154 % de processeur et image absente le 29/11) ; mpv dessine l'interface sur le
                         # calque du dessus, transparent ailleurs
-                        gpu_hwdec_interop="drmprime-overlay", drm_draw_plane="overlay",
-                        drm_drmprime_video_plane="primary",
+                        # Vidéo sur le calque du dessus, interface sur le calque du fond (celui-ci n'accepte pas la
+                        # transparence : posé au-dessus, il cachait la vidéo). Quand l'interface doit se voir pendant
+                        # la lecture (bandeau, volume), la vidéo se réduit vers le haut et l'interface apparaît dessous.
+                        gpu_hwdec_interop="drmprime-overlay", drm_draw_plane="primary",
+                        drm_drmprime_video_plane="overlay",
                         profile="fast", force_window="yes", osd_level=0, input_vo_keyboard=False,
                         terminal=True, term_osd="no", term_status_msg="",
                         msg_level="all=warn,vd=info,cplayer=warn")

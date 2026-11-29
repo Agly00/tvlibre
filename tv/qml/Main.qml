@@ -760,7 +760,10 @@ Window {
         id: volBox
         z: 980; opacity: 0; visible: opacity > 0
         Behavior on opacity { NumberAnimation { duration: 200 } }
-        anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 60
+        // (mode mpv seul à l'écran : en bas, sous la vidéo réduite ; sinon en haut à droite)
+        anchors.right: parent.right; anchors.margins: 60
+        anchors.top: offscreenUi ? undefined : parent.top
+        anchors.bottom: offscreenUi ? parent.bottom : undefined
         width: 460; height: 96; radius: 20; color: "#e0181820"
         Row {
             anchors.centerIn: parent; spacing: 24
