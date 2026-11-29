@@ -1187,8 +1187,7 @@ class Player(QObject):
                                 ("PLAY PAUSE PLAYPAUSE p", "play")):
                     for key in keys.split():
                         f.write("%s script-message tvkey %s\n" % (key, k))
-            common["video_sync"] = "audio"
-            self.mpv = MpvProc(dict(common, vo="dmabuf-wayland,gpu", profile="fast", gpu_context="wayland",
+            self.mpv = MpvProc(dict(common, vo="gpu", profile="fast", gpu_context="wayland",
                                     fullscreen=True, force_window="yes", input_conf=conf,
                                     title="TV Libre vidéo", osd_level=0, input_vo_keyboard=True,
                                     cursor_autohide="always", terminal=True, term_osd="no", term_status_msg="",

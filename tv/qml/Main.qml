@@ -14,7 +14,7 @@ Window {
     // vidéo seule, sans recomposition ; flashs noirs et saccades vus avec l'interface transparente au-dessus)
     readonly property bool overlayNeeded: mode === "menu" || bannerVisible || player.paused || remote.updateReady
                                           || noticeText !== "" || remote.standby || !player.playing
-    onOverlayNeededChanged: if (externalVideo) visible = overlayNeeded
+    // (retrait de l'interface désactivé : pire, coupures en série le 29/11)
     title: "TV Libre"
 
     readonly property color bg: "#0e0e11"
