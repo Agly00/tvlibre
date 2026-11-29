@@ -33,6 +33,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG = os.environ.get("TVLIBRE_TV_CONFIG", "/etc/tvlibre/tv.json")
 DATA = os.path.expanduser(os.environ.get("TVLIBRE_TV_DATA", "~/.local/share/tvlibre-tv"))
 RELAY = "http://127.0.0.1:8090"
+EXTERNAL_VIDEO = os.environ.get("TVLIBRE_VIDEO") == "processus"
 UA = "Mozilla/5.0 (TV Libre)"
 
 
@@ -559,6 +560,8 @@ class Probe:
         os.makedirs(SONDE, exist_ok=True)
         self._purge()
         threading.Thread(target=self._loop, daemon=True).start()
+        if EXTERNAL_VIDEO:
+            threading.Thread(target=self._screen_loop, daemon=True).start()
 
     # -- écriture --
     def write(self, _ev, **kw):
@@ -846,6 +849,45 @@ class Probe:
             else:
                 s["low_since"] = None
 
+    # -- sonde de sortie : ce qui part réellement vers la télé (image finale composée par cage) --
+    def _screen_loop(self):
+        """4 captures/s de l'écran final, en miniature : un « écran noir » est noté (avec sa durée) quand l'image envoyée
+        à la télé devient noire pendant une lecture alors qu'elle ne l'était pas, quelle qu'en soit la cause."""
+        import shutil as _sh
+        if not _sh.which("grim"):
+            return
+        black_since, bright = None, False
+        while True:
+            time.sleep(0.25)
+            with self.lock:
+                s = self.s
+            if not s or not s.get("first"):
+                black_since, bright = None, False
+                continue
+            try:
+                r = subprocess.run(["grim", "-t", "ppm", "-s", "0.05", "-"], capture_output=True, timeout=3)
+                data = r.stdout
+                parts = data.split(b"\n", 3)
+                px = parts[3] if len(parts) == 4 else b""
+                if not px:
+                    continue
+                luma = sum(px) / len(px)
+            except Exception:
+                continue
+            now = time.time()
+            if luma < 10:
+                if bright and black_since is None:
+                    black_since = now
+            else:
+                if black_since is not None:
+                    d = now - black_since
+                    with self.lock:
+                        if self.s is s:
+                            s["flags"]["écran noir"] += 1
+                    self.write("écran noir", name=s.get("name"), duree_s=round(d, 2))
+                    black_since = None
+                bright = True
+
     # -- rapport --
     def report(self, days=31):
         lines, recs = [], []
@@ -870,7 +912,7 @@ class Probe:
         per = collections.defaultdict(collections.Counter)
         for r in recs:
             if r["ev"] in ("attente", "image figée", "saccades", "qualité faible", "démarrage lent", "reprise ratée",
-                           "erreur", "flux suivant", "signalé", "reconnexion"):
+                           "erreur", "flux suivant", "signalé", "reconnexion", "écran noir"):
                 per[r.get("name") or "?"][r["ev"]] += 1
         lines.append("\nPAR CHAÎNE / TITRE (problèmes)")
         for name, c in sorted(per.items(), key=lambda x: -sum(x[1].values()))[:40]:
@@ -946,7 +988,6 @@ def hdmi_audio_device():
 
 # ---------------------------------------------------------------- mpv en processus séparé (affichage par cage)
 
-EXTERNAL_VIDEO = os.environ.get("TVLIBRE_VIDEO") == "processus"
 # Reconnexion au serveur IPTV sans arrêter la lecture (il coupe régulièrement les directs : même principe que
 # l'app iPhone) ; en direct, une fin de flux est traitée comme une coupure.
 LAVF_VOD = "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=4"

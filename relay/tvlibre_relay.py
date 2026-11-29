@@ -22,7 +22,7 @@ import collections, hashlib, io, json, math, os, re, shutil, socket, struct, sub
 import urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.13.3"
+VERSION = "1.14.0"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -2689,7 +2689,7 @@ def updater():
 TV_DIR = "/opt/tvlibre-tv"
 TV_LOG = "/var/log/tvlibre-tv-install.log"
 TV_REPO = "https://codeload.github.com/Agly00/tvlibre/tar.gz/refs/heads/main"
-TV_DEPS_VERSION = "5"           # change → dépendances réinstallées
+TV_DEPS_VERSION = "6"           # change → dépendances réinstallées
 TV_PYSIDE = "PySide6-Essentials"     # pip choisit la plus récente compatible (Bookworm : ≤ 6.7 ; Trixie : 6.8 et plus)
 TV_APT = ["libmpv2", "python3-venv", "cec-utils", "v4l-utils", "libegl1", "libgles2", "libgbm1", "libdrm2",
           "libxkbcommon0", "libfontconfig1", "libfreetype6", "libdbus-1-3", "libglib2.0-0", "libinput10",
@@ -2702,7 +2702,8 @@ TV_APT = ["libmpv2", "python3-venv", "cec-utils", "v4l-utils", "libegl1", "libgl
           "qml6-module-qtqml-workerscript",
           # Affichage par un gestionnaire d'écran minimal (cage) : mpv à part, en fenêtre sous l'interface (1.13.0 ;
           # mpv dessiné dans Qt branché sur l'écran laissait un fichier ouvert par image et saccadait)
-          "cage", "seatd", "wlr-randr", "mpv", "qt6-wayland"]
+          "cage", "seatd", "wlr-randr", "mpv", "qt6-wayland",
+          "grim"]          # sonde de sortie : capture de l'image envoyée à la télé
 
 TV_UNIT = """[Unit]
 Description=TV Libre sur la télé (HDMI)
@@ -3133,6 +3134,10 @@ curl -s -m 10 http://127.0.0.1:8091/sonde/brut | grep -vE '"ev": "(mesure)"' | t
 curl -s -m 10 http://127.0.0.1:8091/sonde/brut | grep '"ev": "mesure"' | tail -3 | cut -c1-400
 echo; echo "--- app télé (journal, 15 min) ---"
 journalctl -u tvlibre-tv --since "-15 min" --no-pager -o short-iso | grep -v cec-ctl | grep -vE "Export failed|libcuda" | tail -25 | mask
+echo "écrans noirs vus à la sortie (sonde, 15 min) : $(curl -s -m 10 http://127.0.0.1:8091/sonde/brut | grep '"écran noir"' | awk -v t=$(($(date +%s)-900)) -F'"t": ' '{split($2,a,","); if (a[1]>t) n++} END{print n+0}')"
+echo "--- affichage (cage / HDMI, 15 min) ---"
+journalctl -u tvlibre-tv --since "-15 min" --no-pager | grep -E "\[(ERROR|INFO)\] \[backend|drm|atomic|modeset|HDMI" | grep -v "Supported" | tail -10
+dmesg 2>/dev/null | grep -iE "vc4|hdmi" | tail -5
 echo "Export failed (15 min) : $(journalctl -u tvlibre-tv --since '-15 min' --no-pager | grep -c 'Export failed') · plantages : $(journalctl -u tvlibre-tv --since '-15 min' --no-pager | grep -cE 'SEGV|ABRT')"
 echo; echo "--- relais (journal, 15 min) ---"
 journalctl -u tvlibre-relay --since "-15 min" --no-pager -o short-iso | tail -15 | mask

@@ -11,6 +11,9 @@ if [ "$MODE" != "eglfs" ] && command -v cage >/dev/null && command -v seatd-laun
   export QT_QPA_PLATFORM=wayland QT_WAYLAND_DISABLE_WINDOWDECORATION=1
   export XDG_RUNTIME_DIR=/run/tvlibre-tv
   export WLR_LIBINPUT_NO_DEVICES=1
+  # Pas d'affichage direct d'une fenêtre par la puce d'affichage (vc4) : chaque bascule entre image composée et image
+  # directe peut reconfigurer la sortie HDMI, et la télé se resynchronise (noir d'environ une seconde)
+  export WLR_SCENE_DISABLE_DIRECT_SCANOUT=1
   # -d : sans décorations ; -s : changement de console permis (dépannage)
   # Accès à l'écran et au clavier : par le service seatd du système s'il tourne (le paquet seatd l'installe et
   # l'active ; seatd-launch refuse alors de démarrer le sien), sinon par un seatd lancé pour l'occasion
