@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.19.2"
+VERSION = "1.19.3"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -61,6 +61,20 @@ def throttled():
         "undervoltage_now": bool(v & 0x1), "throttled_now": bool(v & 0x4), "soft_temp_limit_now": bool(v & 0x8),
         "undervoltage_since_boot": bool(v & 0x10000), "throttled_since_boot": bool(v & 0x40000),
     }
+
+
+VPN_COUNTRIES = {"switzerland", "netherlands", "france", "germany", "belgium", "luxembourg", "austria", "italy"}
+
+
+def vpn_country():
+    """Pays de sortie NordVPN du Pi : réglage /etc/tvlibre/vpn_pays (Suisse par défaut)"""
+    try:
+        c = open("/etc/tvlibre/vpn_pays").read().strip().lower()
+        if c in VPN_COUNTRIES:
+            return c
+    except OSError:
+        pass
+    return os.environ.get("TVLIBRE_VPN_COUNTRY", "Switzerland")
 
 
 def vpn_status():
@@ -2020,14 +2034,14 @@ class Guard:
                 self.vpn = vpn_status()
                 if not self.vpn.get("connected") and shutil.which("nordvpn"):
                     log("VPN déconnecté : reconnexion")
-                    sh(["nordvpn", "connect", os.environ.get("TVLIBRE_VPN_COUNTRY", "Switzerland")], timeout=60)
+                    sh(["nordvpn", "connect", vpn_country()], timeout=60)
                 if self.upstream_host:
                     ok = self.reach(self.upstream_host)
                     self.upstream_ok = ok
                     fails = 0 if ok else fails + 1
                     if fails >= 3 and shutil.which("nordvpn"):
                         log("serveur injoignable 3 fois : autre serveur VPN")
-                        sh(["nordvpn", "connect", os.environ.get("TVLIBRE_VPN_COUNTRY", "Switzerland")], timeout=60)
+                        sh(["nordvpn", "connect", vpn_country()], timeout=60)
                         fails = 0
                 self.last_check = time.time()
             except Exception as e:
@@ -3298,6 +3312,30 @@ class DiagMailbox:
                 pass
             subprocess.run(["systemctl", "restart", "tvlibre-tv"], capture_output=True, timeout=60)
             return "mpv.conf supprimé, app relancée"
+        if a == "vpn_etat":
+            return sh(["nordvpn", "status"], timeout=20)
+        if a == "vpn_pays" and str(arg or "").lower() in VPN_COUNTRIES:
+            with open("/etc/tvlibre/vpn_pays", "w") as f:
+                f.write(str(arg).lower())
+            out = sh(["nordvpn", "connect", str(arg).lower()], timeout=90)
+            return out + "\n\n" + sh(["nordvpn", "status"], timeout=20)
+        if a == "reseau":
+            # connexion TCP au serveur IPTV (temps d'établissement), 5 essais, sans rien télécharger
+            try:
+                host = urllib.parse.urlparse(json.load(open("/etc/tvlibre/tv.json"))["server"]).hostname
+            except Exception:
+                host = None
+            lines = []
+            for i in range(5):
+                t0 = time.time()
+                try:
+                    c = socket.create_connection((host, 80), timeout=8)
+                    c.close()
+                    lines.append("connexion %d : %.0f ms" % (i + 1, (time.time() - t0) * 1000))
+                except Exception as e:
+                    lines.append("connexion %d : échec après %.1f s (%s)" % (i + 1, time.time() - t0, e))
+                time.sleep(1)
+            return "\n".join(lines)
         if a == "mise_a_jour":
             subprocess.Popen(["/opt/tvlibre/update.sh", "--force"])
             return "mise à jour lancée"
