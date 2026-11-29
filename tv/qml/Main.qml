@@ -64,7 +64,7 @@ Window {
 
     Connections {
         target: catalog
-        function onInfoReady(id, info) { if (detailItem && detailItem.id === id) detailInfo = info }
+        function onInfoReady(id, info) { if (detailItem && String(detailItem.id) === String(id)) detailInfo = info }
         function onNotice(t) { noticeText = t; noticeTimer.restart() }
         function onChanged() { groupChannels = catalog.channels(groupIndex) }
         function onEpgReady(sid) { epgTick++ }
@@ -706,7 +706,8 @@ Window {
             anchors.fill: parent; anchors.margins: 90; spacing: 60
             Image {
                 width: 420; height: 630; fillMode: Image.PreserveAspectCrop; asynchronous: true
-                source: detailInfo.cover || (detailItem ? detailItem.poster || "" : "")
+                // (vidée à la fermeture : sinon l'affiche du film précédent restait le temps du chargement)
+                source: area === "detail" ? (detailInfo.cover || (detailItem ? detailItem.poster || "" : "")) : ""
             }
             Column {
                 width: parent.width - 480; spacing: 24
@@ -763,8 +764,7 @@ Window {
         Behavior on opacity { NumberAnimation { duration: 200 } }
         // (mode mpv seul à l'écran : en bas, sous la vidéo réduite ; sinon en haut à droite)
         anchors.right: parent.right; anchors.margins: 60
-        anchors.top: offscreenUi ? undefined : parent.top
-        anchors.bottom: offscreenUi ? parent.bottom : undefined
+        anchors.top: parent.top
         width: 460; height: 96; radius: 20; color: "#e0181820"
         Row {
             anchors.centerIn: parent; spacing: 24

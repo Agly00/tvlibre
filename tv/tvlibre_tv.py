@@ -1197,14 +1197,14 @@ def wayland_screen():
 
 def drm_output():
     """Prise HDMI de la télé et mode (mêmes choix que le relais : /etc/tvlibre/eglfs.json)"""
-    conn, mode = "HDMI-A-2", "1920x1080@50"
+    conn, mode = "HDMI-A-2", "1280x720@50"
     try:
         cfg = json.load(open("/etc/tvlibre/eglfs.json"))
         drm_output.device = cfg.get("device") or "/dev/dri/card1"
         for o in cfg.get("outputs", []):
             if o.get("mode", "off") != "off":
                 conn = re.sub(r"^HDMI(\d)$", r"HDMI-A-\1", o["name"])
-                mode = o["mode"]
+                # (720p 50 Hz : la liaison HDMI d'Agly, avec adaptateur, ne tient pas la 1080p 50 Hz — mire, 29/11)
     except Exception:
         pass
     return conn, mode
@@ -1239,16 +1239,10 @@ class UiOverlay(QObject):
         if now - getattr(self, "_osd_at", 0) > 3:
             self._osd_at = now
             w, h = self.player.mpv.get("osd-width"), self.player.mpv.get("osd-height")
-            if w and h and (w, h) != (self.win.width(), self.win.height()):
-                self.win.setWidth(int(w))
-                self.win.setHeight(int(h))
+            if w and h and (int(w), int(h)) != getattr(self, "osd", None):
+                self.osd = (int(w), int(h))
                 self.dirty, self.last = True, None
         needed = bool(self.win.property("overlayNeeded"))
-        # Vidéo réduite vers le haut tant que le bandeau ou le volume doivent se voir dessous
-        margin = 0.26 if (needed and self.player._playing) else 0.0
-        if margin != getattr(self, "_margin", None):
-            self._margin = margin
-            self.player.mpv.command("set", "video-margin-ratio-bottom", "%g" % margin)
         # Lecture sans rien à montrer (ni menu, ni bandeau, ni volume) : aucun calque d'interface
         if not needed:
             if self.shown:
@@ -1266,6 +1260,9 @@ class UiOverlay(QObject):
                 img = self.win.grabWindow()
             finally:
                 self.grabbing = False
+            osd = getattr(self, "osd", None)
+            if osd and (img.width(), img.height()) != osd:        # interface dessinée en 1080p, écran en 720p
+                img = img.scaled(osd[0], osd[1], Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
             if img.format() != QImage.Format_ARGB32_Premultiplied:
                 img = img.convertToFormat(QImage.Format_ARGB32_Premultiplied)   # = BGRA prémultiplié
             data = bytes(img.constBits())[: img.sizeInBytes()]
@@ -1497,8 +1494,10 @@ class Player(QObject):
                         # Vidéo sur le calque du dessus, interface sur le calque du fond (celui-ci n'accepte pas la
                         # transparence : posé au-dessus, il cachait la vidéo). Quand l'interface doit se voir pendant
                         # la lecture (bandeau, volume), la vidéo se réduit vers le haut et l'interface apparaît dessous.
-                        gpu_hwdec_interop="drmprime-overlay", drm_draw_plane="primary",
-                        drm_drmprime_video_plane="overlay",
+                        # (1.17.6 : vidéo au-dessus = vidéo invisible chez Agly ; retour à la disposition qui
+                        # marche : vidéo sur le calque du fond, interface au-dessus, opaque quand elle s'affiche)
+                        gpu_hwdec_interop="drmprime-overlay", drm_draw_plane="overlay",
+                        drm_drmprime_video_plane="primary",
                         profile="fast", force_window="yes", osd_level=0, input_vo_keyboard=False,
                         terminal=True, term_osd="no", term_status_msg="",
                         msg_level="all=warn,vd=info,cplayer=warn")
