@@ -1045,6 +1045,11 @@ class MpvProc:
                         fn = self._obs.get(msg.get("id"))
                         if fn:
                             fn(msg.get("name"), msg.get("data"))
+                    elif ev == "client-message":
+                        a = msg.get("args") or []
+                        if len(a) == 2 and a[0] == "tvkey":
+                            for fn in self._ev["tvkey"]:
+                                fn(a[1])
                     elif ev == "end-file":
                         for fn in self._ev["end-file"]:
                             fn(_EndEv(msg.get("reason"), msg.get("file_error")))
@@ -1174,8 +1179,18 @@ class Player(QObject):
                 keep_open="no", idle="yes", input_default_bindings=False, osc=False)
         if not demo and self.external:
             # Fenêtre vidéo à part, plein écran, sous l'interface (ouverte avant elle : cage empile les fenêtres)
-            self.mpv = MpvProc(dict(common, vo="gpu", gpu_context="wayland", fullscreen=True, force_window="yes",
-                                    title="TV Libre vidéo", osd_level=0, input_vo_keyboard=False,
+            # Touches de la télécommande quand l'interface est retirée : mpv les reçoit et les renvoie à l'app
+            conf = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "tvlibre-input.conf")
+            with open(conf, "w") as f:
+                for keys, k in (("UP", "up"), ("DOWN", "down"), ("LEFT", "left"), ("RIGHT", "right"),
+                                ("ENTER KP_ENTER SPACE", "ok"), ("ESC BS BACK", "back"), ("MENU HOME", "menu"),
+                                ("PLAY PAUSE PLAYPAUSE p", "play")):
+                    for key in keys.split():
+                        f.write("%s script-message tvkey %s\n" % (key, k))
+            common["video_sync"] = "audio"
+            self.mpv = MpvProc(dict(common, vo="dmabuf-wayland,gpu", profile="fast", gpu_context="wayland",
+                                    fullscreen=True, force_window="yes", input_conf=conf,
+                                    title="TV Libre vidéo", osd_level=0, input_vo_keyboard=True,
                                     cursor_autohide="always", terminal=True, term_osd="no", term_status_msg="",
                                     msg_level="all=warn,vd=info,cplayer=warn"),
                                os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "tvlibre-mpv.sock"))
@@ -1667,6 +1682,8 @@ def main():
     player = Player(xt, demo=args.demo)
     remote = Remote()
     remote.player = player
+    if player.external:
+        player.mpv.event_callback("tvkey")(lambda k: remote.key.emit(k))
     remote.reload.connect(catalog.reapply)
     if not args.shot:
         serve_remote(remote, player)

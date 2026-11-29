@@ -10,6 +10,11 @@ Window {
     visibility: demoMode ? Window.Windowed : Window.FullScreen
     // (vidéo à part sous l'interface : fond transparent, sinon il la cacherait)
     color: externalVideo ? "transparent" : "black"
+    // Vidéo à part : pendant la lecture sans rien à montrer par-dessus, l'interface se retire (cage affiche la
+    // vidéo seule, sans recomposition ; flashs noirs et saccades vus avec l'interface transparente au-dessus)
+    readonly property bool overlayNeeded: mode === "menu" || bannerVisible || player.paused || remote.updateReady
+                                          || noticeText !== "" || remote.standby || !player.playing
+    onOverlayNeededChanged: if (externalVideo) visible = overlayNeeded
     title: "TV Libre"
 
     readonly property color bg: "#0e0e11"
@@ -152,7 +157,7 @@ Window {
             bannerVisible ? bannerTimer.stop() : null
             bannerVisible = !bannerVisible
         } else if (k === "back" || k === "menu") {
-            mode = "menu"; page = 0; area = "grid"
+            player.stop(); mode = "menu"; page = 0; area = "grid"      // menus : la chaîne s'arrête net
         }
     }
 
