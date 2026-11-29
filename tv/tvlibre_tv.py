@@ -1254,6 +1254,7 @@ class UiOverlay(QObject):
         if not self.dirty and self.shown:
             return
         self.dirty = False
+        t0 = time.monotonic()
         try:
             from PySide6.QtGui import QImage
             import zlib
@@ -1285,8 +1286,49 @@ class UiOverlay(QObject):
                                     img.bytesPerLine())
             self.shown = True
             self.pushes = getattr(self, "pushes", 0) + 1
+            cost = time.monotonic() - t0
+            lag = time.monotonic() - LAST_KEY[0]
+            first = LAST_KEY[0] != getattr(self, "_seen_key", None)
+            self._seen_key = LAST_KEY[0]
+            if cost > 0.25 or (first and 0.6 < lag < 10):
+                print("interface → écran : image %.0f ms, %.1f s après la dernière touche" % (cost * 1000, lag), flush=True)
         except Exception as e:
             print("interface → mpv :", e, flush=True)
+
+
+LAST_KEY = [0.0]
+
+
+def stall_watch(app):
+    """Boîte noire de l'interface : la boucle de l'app ne tourne plus pendant plus de 0,4 s (menu qui rame, touches
+    sans effet) : on note la durée et l'endroit exact du code où elle est bloquée (pile), dans le journal et la sonde."""
+    import traceback
+    beat = [time.monotonic()]
+    t = QTimer(app)
+    t.timeout.connect(lambda: beat.__setitem__(0, time.monotonic()))
+    t.start(100)
+    app._stall_timer = t
+    main_id = threading.main_thread().ident
+
+    def watch():
+        stuck_at, stack, by_key = None, "", False
+        while True:
+            time.sleep(0.1)
+            b = beat[0]
+            late = time.monotonic() - b
+            if late > 0.4:
+                if stuck_at != b:                      # début du blocage : l'endroit du code où l'app est arrêtée
+                    stuck_at, by_key = b, time.monotonic() - LAST_KEY[0] < 3
+                    fr = sys._current_frames().get(main_id)
+                    stack = " < ".join("%s:%d %s" % (os.path.basename(f.filename), f.lineno, f.name)
+                                       for f in reversed(traceback.extract_stack(fr)[-6:])) if fr else "?"
+            elif stuck_at is not None and b != stuck_at:   # reprise : durée totale
+                total = b - stuck_at
+                stuck_at = None
+                if total > 1.0 or by_key:
+                    print("interface bloquée %.1f s : %s" % (total, stack), flush=True)
+                    PROBE.event("interface lente", bloque_s=round(total, 1), pile=stack[:400])
+    threading.Thread(target=watch, daemon=True).start()
 
 
 def evdev_keys(emit):
@@ -1316,6 +1358,7 @@ def evdev_keys(emit):
                 return
             _s, _u, typ, code, val = struct.unpack(fmt, data)
             if typ == 1 and val in (1, 2) and code in codes:
+                LAST_KEY[0] = time.monotonic()
                 emit(codes[code])
 
     started = set()
@@ -2077,6 +2120,7 @@ def main():
     if not engine.rootObjects():
         sys.exit("interface introuvable ou invalide")
     player.window = engine.rootObjects()[0]          # (remise au-dessus après une relance de mpv)
+    stall_watch(app)
     if external and DRM_VIDEO:
         player.overlay = UiOverlay(player.window, player)
         threading.Thread(target=evdev_keys, args=(remote.key.emit,), daemon=True).start()
