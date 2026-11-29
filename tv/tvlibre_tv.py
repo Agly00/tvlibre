@@ -1232,7 +1232,16 @@ class UiOverlay(QObject):
         self.dirty, self.last, self.shown = True, None, False
 
     def _push(self):
-        if not self.dirty or not self.player.mpv:
+        if not self.player.mpv:
+            return
+        # Lecture sans rien à montrer par-dessus (ni menu, ni bandeau, ni volume) : aucun calque d'interface,
+        # la vidéo est seule à l'écran (décidé par l'état de l'interface, pas par l'analyse de l'image)
+        if not self.win.property("overlayNeeded"):
+            if self.shown:
+                self.player.mpv.command("overlay-remove", 0)
+                self.shown, self.last = False, None
+            return
+        if not self.dirty and self.shown:
             return
         self.dirty = False
         try:

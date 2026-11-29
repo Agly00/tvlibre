@@ -14,6 +14,7 @@ Window {
     // vidéo seule, sans recomposition ; flashs noirs et saccades vus avec l'interface transparente au-dessus)
     readonly property bool overlayNeeded: mode === "menu" || bannerVisible || player.paused || remote.updateReady
                                           || noticeText !== "" || remote.standby || !player.playing
+                                          || volBox.opacity > 0 || toast !== ""
     // (les coupures en série du 29/11 venaient de l'affichage direct, désactivé depuis dans run.sh)
     // (retrait de l'interface désactivé : coupures irrégulières, deux fois le 29/11, même sans affichage direct)
     title: "TV Libre"
