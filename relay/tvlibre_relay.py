@@ -18,11 +18,11 @@ Le Raspberry joint le serveur IPTV à travers NordVPN et sert à l'iPhone et à 
 Une seule lecture à la fois vers le serveur (abonnement limité à une connexion).
 Bibliothèque standard Python uniquement, plus ffmpeg.
 """
-import collections, hashlib, io, json, math, os, re, shutil, socket, struct, subprocess, sys, tarfile, threading, time, uuid
+import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struct, subprocess, sys, tarfile, threading, time, uuid
 import urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.14.0"
+VERSION = "1.14.1"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -3100,12 +3100,22 @@ WantedBy=multi-user.target
                 quiet_since = None
                 log("AirPlay : iPhone connecté, l'app télé rend l'écran")
                 subprocess.run(["systemctl", "stop", "tvlibre-tv.service"], capture_output=True, timeout=60)
+                # Secours AirPlay : le téléphone a mis la télé en veille (priorité au téléphone) ; on la rallume sur
+                # cette entrée pour afficher son flux
+                for d in sorted(glob.glob("/dev/cec*")):
+                    subprocess.run(["cec-ctl", "-d", d, "--to", "0", "--image-view-on"], capture_output=True, timeout=8)
+                    subprocess.run(["cec-ctl", "-d", d, "--active-source", "phys-addr=" +
+                                    (sh(["cec-ctl", "-d", d, "--phys-addr"]) or "1.0.0.0").split()[-1]],
+                                   capture_output=True, timeout=8)
             elif not on and self.active:
                 quiet_since = quiet_since or time.time()
                 if time.time() - quiet_since > 5:
                     self.active = False
                     log("AirPlay : fin, retour de l'app télé")
                     subprocess.run(["systemctl", "start", "tvlibre-tv.service"], capture_output=True, timeout=60)
+                    if os.path.exists("/root/.local/share/tvlibre-tv/veille"):       # elle était en veille : on l'y remet
+                        for d in sorted(glob.glob("/dev/cec*")):
+                            subprocess.run(["cec-ctl", "-d", d, "--to", "0", "--standby"], capture_output=True, timeout=8)
             elif on:
                 quiet_since = None
 
