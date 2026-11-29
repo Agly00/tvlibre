@@ -1611,9 +1611,21 @@ class Player(QObject):
         elif why.startswith("erreur"):
             self._next_stream()
 
+    # Films et séries : même principe que l'app iPhone (Remux.swift) et que Kodi (cache lu en avance à plusieurs fois
+    # le débit) : grosse réserve lue le plus loin possible devant la lecture, connexion muette coupée vite et reprise
+    # au bout de la réserve ; après une panne sèche, on attend d'avoir 6 s d'avance avant de repartir (au lieu de
+    # repartir à 1 s et recaler aussitôt : 17 arrêts en 2 min le 29/11, boîte noire).
+    VOD_CACHE = {"demuxer-readahead-secs": "900", "demuxer-max-bytes": "600MiB", "demuxer-max-back-bytes": "100MiB",
+                 "cache-pause-wait": "6", "cache-pause-initial": "yes", "network-timeout": "8"}
+    LIVE_CACHE = {"demuxer-readahead-secs": "20", "demuxer-max-bytes": "150MiB", "demuxer-max-back-bytes": "50MiB",
+                  "cache-pause-wait": "2", "cache-pause-initial": "no", "network-timeout": "8"}
+
     def _lavf(self, it):
         if self.mpv and self.external:
-            self.mpv.command("set", "stream-lavf-o", LAVF_LIVE if it.get("kind") == "live" else LAVF_VOD)
+            live = it.get("kind") == "live"
+            self.mpv.command("set", "stream-lavf-o", LAVF_LIVE if live else LAVF_VOD)
+            for k, v in (self.LIVE_CACHE if live else self.VOD_CACHE).items():
+                self.mpv.command("set", k, v)
 
     def _next_stream(self):
         """Flux en panne : le suivant de la même chaîne (Xtream d'abord, repli ensuite)"""
