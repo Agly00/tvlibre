@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.21.7"
+VERSION = "1.21.8"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -3326,6 +3326,26 @@ class DiagMailbox:
                 return c.recv(65536).decode("utf-8", "replace")
             except OSError as e:
                 return "erreur : %s" % e
+        if a == "netplus":
+            # liste Netplus envoyée par le téléphone : présente ? téléchargeable par le Pi ? (hôte seul, jamais le jeton)
+            try:
+                fb = json.load(open("/etc/tvlibre/tv.json")).get("fallback") or []
+            except Exception as e:
+                return "configuration illisible : %s" % e
+            if not fb:
+                return "aucune liste Netplus reçue du téléphone (champ « fallback » vide)"
+            out = ["%d liste(s) reçue(s)" % len(fb)]
+            for u in fb:
+                host = urllib.parse.urlparse(u).hostname
+                t0 = time.time()
+                try:
+                    req = urllib.request.Request(u, headers={"User-Agent": "VLC/3.0.21 LibVLC/3.0.21"})
+                    txt = urllib.request.urlopen(req, timeout=25).read().decode("utf-8", "replace")
+                    out.append("%s : téléchargée en %.1f s, %d chaînes" % (host, time.time() - t0, txt.count("#EXTINF")))
+                except Exception as e:
+                    out.append("%s : ÉCHEC après %.1f s (%s)" % (host, time.time() - t0, mask_secrets(str(e))[:150]))
+            out.append("VPN : " + (sh(["nordvpn", "status"], timeout=20) or "?").split("\n")[0])
+            return "\n".join(out)
         if a == "grille":
             try:
                 d = json.loads(urllib.request.urlopen("http://127.0.0.1:8091/grille", timeout=10).read())

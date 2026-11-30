@@ -264,7 +264,8 @@ class Catalog(QObject):
             try:
                 req = urllib.request.Request(url, headers={"User-Agent": UA})
                 text = urllib.request.urlopen(req, timeout=25).read().decode("utf-8", "replace")
-            except Exception:
+            except Exception as e:
+                print("liste Netplus (%s) non chargée : %s" % (urllib.parse.urlparse(url).hostname, str(e)[:120]), flush=True)
                 continue
             info = None
             for line in text.splitlines():
