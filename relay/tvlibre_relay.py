@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.21.0"
+VERSION = "1.21.1"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -3217,6 +3217,43 @@ for pl,ts in ch.items():
 """
 
 
+LAYERS_PROBE = r"""
+import ctypes,fcntl,glob,os,re,struct,time
+def IOWR(nr,size): return (3<<30)|(size<<16)|(0x64<<8)|nr
+def fmt(v): return struct.pack('<I',v).decode('ascii','replace')
+out=[]
+for card in sorted(glob.glob('/dev/dri/card*')):
+    try: fd=os.open(card,os.O_RDWR)
+    except OSError as e: out.append('%s : %s'%(card,e)); continue
+    try:
+        fcntl.ioctl(fd,(1<<30)|(16<<16)|(0x64<<8)|0x0d,struct.pack('QQ',2,1))   # plans universels
+        res=bytearray(struct.pack('QI4x',0,0)); fcntl.ioctl(fd,IOWR(0xB5,16),res,True)
+        n=struct.unpack('QI4x',res)[1]
+        if not n: continue
+        ids=(ctypes.c_uint32*n)(); res=bytearray(struct.pack('QI4x',ctypes.addressof(ids),n)); fcntl.ioctl(fd,IOWR(0xB5,16),res,True)
+        out.append('%s : %d plans'%(card,n))
+        for pid in ids:
+            b=bytearray(struct.pack('6IQ',pid,0,0,0,0,0,0)); fcntl.ioctl(fd,IOWR(0xB6,32),b,True)
+            c=struct.unpack('6IQ',b)[5]; fm=(ctypes.c_uint32*c)()
+            b=bytearray(struct.pack('6IQ',pid,0,0,0,0,c,ctypes.addressof(fm))); fcntl.ioctl(fd,IOWR(0xB6,32),b,True)
+            out.append('  plan %d : %s'%(pid,' '.join(sorted(set(fmt(x) for x in fm if fmt(x) in ('AR24','XR24','AB24','XB24','RA24','BA24','AR30','XR30'))))))
+    except OSError as e: out.append('%s : %s'%(card,e))
+    finally: os.close(fd)
+print('\n'.join(out))
+st=[p for p in glob.glob('/sys/kernel/debug/dri/*/state') if 'plane' in open(p).read()][0]
+seen=set(); t0=time.time()
+while time.time()-t0<20:
+    txt=open(st).read()
+    blocks=[b for b in re.split(r'(?=plane\[)',txt) if b.startswith('plane[') and 'fb=0' not in b.split('\n')[2]]
+    key=tuple(re.sub(r'fb=\d+','',b) for b in blocks)
+    if len(blocks)>=2 and key not in seen:
+        seen.add(key); print('--- couches actives (%.1f s) ---'%(time.time()-t0))
+        for b in blocks: print('\n'.join(l for l in b.strip().split('\n') if re.search(r'plane\[|crtc=|format|zpos|alpha|blend|crtc-pos|src-pos|normalized',l)))
+    time.sleep(0.2)
+if not seen: print('aucun moment avec 2 couches actives en 20 s (afficher le bandeau ou le volume pendant le relevé)')
+"""
+
+
 def mask_secrets(txt):
     txt = re.sub(r"/(live|movie|series|timeshift)/[^/\s]+/[^/\s]+/", r"/\1/***/***/", txt)
     return re.sub(r"(username|password)=[^&\s]+", r"\1=***", txt)
@@ -3289,6 +3326,8 @@ class DiagMailbox:
                 return c.recv(65536).decode("utf-8", "replace")
             except OSError as e:
                 return "erreur : %s" % e
+        if a == "couches":
+            return sh(["python3", "-c", LAYERS_PROBE], timeout=60)
         if a == "releve_sortie":
             return sh(["python3", "-c", OUTPUT_PROBE], timeout=40)
         if a == "mire":
