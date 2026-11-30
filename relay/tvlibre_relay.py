@@ -19,10 +19,10 @@ Une seule lecture à la fois vers le serveur (abonnement limité à une connexio
 Bibliothèque standard Python uniquement, plus ffmpeg.
 """
 import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struct, subprocess, sys, tarfile, threading, time, uuid
-import urllib.request, urllib.parse
+import http.client, urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.22.3"
+VERSION = "1.22.4"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -3582,16 +3582,37 @@ def direct_bypass():
         fb = json.load(open("/etc/tvlibre/tv.json")).get("fallback") or []
     except Exception:
         return
-    hosts = set()
+    hosts, txt_urls = set(), []
     for u in fb:
         try:
             req = urllib.request.Request(u, headers={"User-Agent": "VLC/3.0.21 LibVLC/3.0.21"})
             txt = urllib.request.urlopen(req, timeout=25).read().decode("utf-8", "replace")
         except Exception:
             continue
+        txt_urls += [l.strip() for l in txt.splitlines() if l.strip().startswith("http")]
         for line in txt.splitlines():
             h = urllib.parse.urlparse(line.strip()).hostname if line.strip().startswith("http") else None
             if h and any(w in h for w in words):
+                hosts.add(h)
+    # serveurs de renvoi (« cache1a.netplus.ch »…) : la première adresse redirige ailleurs, à mettre aussi hors VPN
+    picks = [x for x in txt_urls if any(w in (urllib.parse.urlparse(x).hostname or "") for w in words)]
+    for su in picks[::max(1, len(picks) // 25)][:25]:
+        for _ in range(3):                                    # jusqu'à 3 renvois
+            p = urllib.parse.urlsplit(su)
+            try:
+                cls = http.client.HTTPSConnection if p.scheme == "https" else http.client.HTTPConnection
+                c = cls(p.hostname, p.port, timeout=8)
+                c.request("GET", (p.path or "/") + ("?" + p.query if p.query else ""), headers={"User-Agent": "VLC/3.0.21 LibVLC/3.0.21"})
+                r = c.getresponse()
+                loc = r.getheader("Location")
+                c.close()
+            except Exception:
+                break
+            if r.status not in (301, 302, 303, 307, 308) or not loc:
+                break
+            su = urllib.parse.urljoin(su, loc)
+            h = urllib.parse.urlparse(su).hostname
+            if h:
                 hosts.add(h)
     nets = set()
     for h in hosts:
