@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.22.2"
+VERSION = "1.22.3"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -3354,7 +3354,8 @@ class DiagMailbox:
                                + " adresse(s) ; " + (sh(["sh", "-c", "getent ahostsv6 viamotionhsi.netplus.ch | head -1"], timeout=10) or "netplus sans IPv6").strip()[:80])
                     for su in nps[:6:2]:
                         for fam in ("-4", "-6"):
-                            code = sh(["curl", fam, "-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "8", su], timeout=15)
+                            code = sh(["curl", fam, "-sL", "-o", "/dev/null", "-w", "%{http_code} %{num_redirects} redir. vers %{url_effective}", "--max-time", "8", su], timeout=15)
+                            code = re.sub(r"(https?://[^/\s]+)\S*", r"\1", code or "")       # hôte seul, jamais le jeton
                             out.append("  netplus %s (%s) : %s" % (urllib.parse.urlparse(su).path.split("/")[1][:25] if "/" in urllib.parse.urlparse(su).path else "?", fam, (code or "?").strip()))
                     opts = sorted({l.split("=", 1)[0] for l in txt.splitlines() if l.startswith("#EXTVLCOPT")})
                     out.append("options d'en-têtes dans la liste : %s" % (", ".join(opts) or "aucune"))
