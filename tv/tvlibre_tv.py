@@ -1372,6 +1372,13 @@ def evdev_keys(emit):
         time.sleep(10)                           # (appareils branchés plus tard)
 
 
+def _quiet(fn):
+    try:
+        fn()
+    except Exception:
+        pass
+
+
 def _proxy_snapshot():
     try:
         from vodproxy import CLIENT as PROXY
@@ -1657,6 +1664,15 @@ class Player(QObject):
         save_volume(self._vol)
         return self._vol
 
+    def _diagnose(self, source):
+        """Direct qui décroche 3 fois en une minute : diagnostic VPN / fournisseur par le relais (en fond)"""
+        now = time.time()
+        if now - getattr(self, "_last_diag", 0) < 90:
+            return
+        self._last_diag = now
+        threading.Thread(target=lambda: _quiet(lambda: urllib.request.urlopen(
+            RELAY + "/diag/panne?source=" + source, timeout=150).read()), daemon=True).start()
+
     def _on_end(self, why):
         """Fin de lecture inattendue. Direct : le serveur coupe régulièrement la connexion, on se reconnecte au même flux
         (jusqu'à 3 fois par minute), puis on passe au flux suivant de la chaîne."""
@@ -1674,6 +1690,7 @@ class Player(QObject):
                 self.mpv.play(self._cur_url)
                 return
             self._recon = []
+            self._diagnose("direct")
             self._next_stream()
         elif why.startswith("erreur"):
             self._next_stream()
@@ -2021,6 +2038,12 @@ def serve_remote(remote, player, port=8091):
                     v = player.set_volume(volume=float(player.mpv.volume or 100) + (5 if k == "volup" else -5))
                 remote.volumeShown.emit(int(round(v["volume"])), v["mute"])     # barre de volume à l'écran
                 return self.reply(200, {"ok": True, "volume": v["volume"], "muet": v["mute"]})
+            if u.path == "/notice" and q.get("t"):
+                print("panne : " + q["t"][:120], flush=True)        # (journal de l'app : vu par la boîte noire)
+                cat = getattr(remote, "catalog", None)
+                if cat is not None:
+                    cat.notice.emit(q["t"][:120])
+                return self.reply(200, {"ok": True})
             if u.path == "/mire":
                 remote.mireRequest.emit()
                 return self.reply(200, {"ok": True})
@@ -2110,6 +2133,7 @@ def main():
     player = Player(xt, demo=args.demo)
     remote = Remote()
     remote.player = player
+    remote.catalog = catalog                     # (messages de panne envoyés par le relais)
     if player.external:
         player.on_mpv_key(lambda k: remote.key.emit(k))
     remote.reload.connect(catalog.reapply)

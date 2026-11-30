@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.20.3"
+VERSION = "1.21.0"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -3487,6 +3487,111 @@ def dns_pin_loop():
         time.sleep(600)
 
 
+# ---------------------------------------------------------------- panne de flux : VPN ou fournisseur ?
+PANNE = {"lock": threading.Lock(), "last_switch": 0.0, "last_notice": 0.0, "last": None}
+
+
+def _tcp_ok(host, port, timeout=3.0):
+    try:
+        socket.create_connection((host, port), timeout=timeout).close()
+        return True
+    except Exception:
+        return False
+
+
+def _dns_ok(name="www.google.com", timeout=4.0):
+    res = []
+    t = threading.Thread(target=lambda: res.append(bool(socket.getaddrinfo(name, 443))), daemon=True)
+    t.start()
+    t.join(timeout)                                   # (getaddrinfo n'a pas de délai propre)
+    return bool(res and res[0])
+
+
+def _vpn_host():
+    m = re.search(r"Hostname:\s*(\S+)", sh(["nordvpn", "status"], timeout=20) or "")
+    return m.group(1) if m else ""
+
+
+def _vpn_switch():
+    """Autre serveur NordVPN du même pays (pas le même que l'actuel)"""
+    old = _vpn_host()
+    sh(["nordvpn", "connect", vpn_country()], timeout=90)
+    new = _vpn_host()
+    m = re.match(r"([a-z]+)(\d+)\.", old)
+    if new == old and m:
+        for d in (1, -1, 2, -2, 3, -3):
+            sh(["nordvpn", "connect", "%s%d" % (m.group(1), int(m.group(2)) + d)], timeout=60)
+            new = _vpn_host()
+            if new and new != old:
+                break
+    return old, new
+
+
+def _tv_notice(text):
+    try:
+        urllib.request.urlopen("http://127.0.0.1:8091/notice?" + urllib.parse.urlencode({"t": text}), timeout=3).read()
+    except Exception:
+        pass
+
+
+def diagnose_outage(source=""):
+    """Flux muet (film ou direct) : trois vérifications sans ouvrir de flux, puis le remède qui correspond.
+    1. le tunnel VPN joint deux sites neutres et le DNS répond ; 2. le serveur IPTV accepte une connexion ;
+    3. le compte répond à une demande d'infos. Tunnel ou route en panne : autre serveur VPN (1 fois / 10 min) ;
+    tout répond mais le flux reste muet : le fournisseur bride, on ne touche pas au VPN et on espace les essais."""
+    if not PANNE["lock"].acquire(blocking=False):
+        return PANNE["last"] or {"verdict": "en cours"}
+    try:
+        t0 = time.time()
+        tunnel = _tcp_ok("1.1.1.1", 443) or _tcp_ok("8.8.8.8", 443)
+        dns = _dns_ok()
+        try:
+            cfg = json.load(open("/etc/tvlibre/tv.json"))
+            u = urllib.parse.urlparse(cfg["server"])
+            iptv = _tcp_ok(u.hostname, u.port or (443 if u.scheme == "https" else 80), 5)
+        except Exception:
+            cfg, iptv = None, False
+        api = False
+        if iptv and cfg:
+            try:
+                q = urllib.parse.urlencode({"username": cfg["username"], "password": cfg["password"]})
+                req = urllib.request.Request(cfg["server"].rstrip("/") + "/player_api.php?" + q,
+                                             headers={"User-Agent": "VLC/3.0.21 LibVLC/3.0.21"})
+                api = b"user_info" in urllib.request.urlopen(req, timeout=8).read(4096)
+            except Exception:
+                api = False
+        if not tunnel or not dns:
+            verdict = "vpn"
+        elif not iptv:
+            verdict = "route"
+        else:
+            verdict = "fournisseur" if api else "compte"
+        remede = "aucun"
+        now = time.time()
+        if verdict in ("vpn", "route"):
+            if now - PANNE["last_switch"] > 600:
+                PANNE["last_switch"] = now
+                _tv_notice("Connexion lente : changement de serveur VPN…")
+                old, new = _vpn_switch()
+                remede = "serveur VPN %s → %s" % (old or "?", new or "?")
+            else:
+                remede = "VPN déjà changé il y a moins de 10 min"
+        elif now - PANNE["last_notice"] > 120:
+            PANNE["last_notice"] = now
+            _tv_notice("Le fournisseur ne répond plus, nouvel essai en cours" if verdict == "fournisseur"
+                       else "Le compte IPTV ne répond plus, nouvel essai en cours")
+            remede = "essais espacés"
+        res = {"verdict": verdict, "tunnel": tunnel, "dns": dns, "iptv": iptv, "compte": api, "remede": remede,
+               "source": source, "duree_s": round(time.time() - t0, 1), "t": now}
+        PANNE["last"] = res
+        log("panne de flux (%s) : verdict %s · tunnel %s, DNS %s, serveur IPTV %s, compte %s · remède : %s" % (
+            source, verdict, "ok" if tunnel else "HS", "ok" if dns else "HS", "ok" if iptv else "HS",
+            "ok" if api else "HS", remede))
+        return res
+    finally:
+        PANNE["lock"].release()
+
+
 REBOOT_MARK = "/var/lib/tvlibre/dernier-redemarrage"
 POWER_PRESSES = []
 POWER_TAKEOVER = [0.0]
@@ -3889,6 +3994,10 @@ class Handler(BaseHTTPRequestHandler):
         u = urllib.parse.urlparse(self.path)
         q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
         try:
+            if u.path == "/diag/panne":
+                if not self.client_address[0].startswith("127."):
+                    return self.js({"error": "local seulement"}, 403)
+                return self.js(diagnose_outage(q.get("source", "")))
             if u.path == "/tv/power":
                 # Télécommande du téléphone : allumer (priorité à la télé), veille (priorité au téléphone), relancer
                 if not self.lan():

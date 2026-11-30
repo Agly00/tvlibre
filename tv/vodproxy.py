@@ -38,6 +38,7 @@ CRITICAL_AHEAD_S = 60
 CRITICAL_RATE = 1.3
 CYCLE_MIN_INTERVAL = 180
 PORT = 8093
+RELAY = "http://127.0.0.1:8090"
 
 
 class Film:
@@ -56,7 +57,33 @@ class Film:
         self.waiting = None                  # position attendue par une lecture bloquée
         self.stats = {"connexions": 0, "relances_critiques": 0, "relances_muettes": 0, "pleine": 0,
                       "derniere_relance": 0.0, "erreurs": 0}
+        self.last_data = time.time()
+        self.slow_until = 0.0                # fournisseur qui bride : essais espacés jusque-là
         threading.Thread(target=self._fetch_loop, daemon=True).start()
+        threading.Thread(target=self._outage_watch, daemon=True).start()
+
+    def _outage_watch(self):
+        """Flux muet depuis 20 s alors que la réserve est basse (ou qu'une lecture attend) : le relais fait le
+        diagnostic VPN / fournisseur et applique le remède ; ici, essais espacés si c'est le fournisseur"""
+        last = 0.0
+        while not self.closed:
+            time.sleep(2)
+            now = time.time()
+            with self.cond:
+                low = self.waiting is not None or self.ahead_bytes() / self.film_rate() < 60
+                if self.total is not None and self._contig_end(self.reader_pos()) >= self.total:
+                    low = False                       # (tout est déjà là)
+            if not low or now - self.last_data < 20 or now - last < 90:
+                continue
+            last = now
+            try:
+                r = json.loads(urllib.request.urlopen(RELAY + "/diag/panne?source=film", timeout=150).read())
+            except Exception as e:
+                self.log("films : diagnostic de panne impossible (%s)" % e)
+                continue
+            self.stats["diagnostic"] = "%s (%s)" % (r.get("verdict"), r.get("remede"))
+            if r.get("verdict") in ("fournisseur", "compte"):
+                self.slow_until = time.time() + 180
 
     # -------------------------------------------------- réserve
     def _have(self, pos):
@@ -159,7 +186,7 @@ class Film:
                 if "timed out" in str(e).lower():
                     self.stats["relances_muettes"] += 1
                 self.log("films : connexion interrompue (%s), reprise dans %.0f s" % (str(e)[:80], backoff))
-                time.sleep(backoff)
+                time.sleep(max(backoff, 15.0) if time.time() < self.slow_until else backoff)
                 # (attente courte : avec 30 s, une fois le serveur revenu, le film restait figé jusqu'à 30 s de plus,
                 #  vu le 29/11 à 22:10 ; le silence de 12 s espace déjà les essais)
                 backoff = min(5.0, backoff * 2)
@@ -214,6 +241,7 @@ class Film:
                 r.close()
                 return
             now = time.time()
+            self.last_data = now
             with self.cond:
                 self.received.append((now, len(data)))
                 off = 0
