@@ -1123,6 +1123,16 @@ class MpvProc:
         self._pending.pop(rid, None)
         return w[1]
 
+    def send(self, cmd):
+        """Commande sans attendre la réponse de mpv (volume : mpv peut être occupé quelques secondes à relancer le son,
+        la commande s'applique dès qu'il est libre ; la télécommande, elle, ne doit jamais attendre)"""
+        with self._lock:
+            self.__dict__["_rid"] += 1
+            try:
+                self._s.sendall(json.dumps({"command": cmd, "request_id": self._rid}).encode() + b"\n")
+            except OSError:
+                pass
+
     def get(self, name):
         r = self._req(["get_property", name], timeout=1.5)
         return r.get("data") if r and r.get("error") == "success" else None
@@ -1655,14 +1665,18 @@ class Player(QObject):
     def set_volume(self, volume=None, mute=None):
         if not self.mpv:
             return self._vol
+        # Volume tenu par l'app (pas relu dans mpv) et envoyé sans attendre : un appui = une réponse immédiate,
+        # même quand mpv est occupé (relance du son sur un flux aux horodatages cassés : plusieurs secondes)
+        v = dict(self._vol)
         if volume is not None:
-            self.mpv.volume = max(0, min(130, volume))
-            self.mpv.mute = False
+            v["volume"], v["mute"] = float(max(0, min(130, volume))), False
         if mute is not None:
-            self.mpv.mute = mute
-        self._vol = {"volume": float(self.mpv.volume or 0), "mute": bool(self.mpv.mute)}
-        save_volume(self._vol)
-        return self._vol
+            v["mute"] = bool(mute)
+        self._vol = v
+        self.mpv.send(["set_property", "volume", v["volume"]])
+        self.mpv.send(["set_property", "mute", v["mute"]])
+        threading.Thread(target=save_volume, args=(v,), daemon=True).start()
+        return v
 
     def _diagnose(self, source):
         """Direct qui décroche 3 fois en une minute : diagnostic VPN / fournisseur par le relais (en fond)"""
@@ -2033,9 +2047,9 @@ def serve_remote(remote, player, port=8091):
             if u.path == "/key" and q.get("k") in ("volup", "voldown", "mute") and player.mpv:
                 k = q["k"]
                 if k == "mute":
-                    v = player.set_volume(mute=not player.mpv.mute)
+                    v = player.set_volume(mute=not player._vol["mute"])
                 else:
-                    v = player.set_volume(volume=float(player.mpv.volume or 100) + (5 if k == "volup" else -5))
+                    v = player.set_volume(volume=player._vol["volume"] + (5 if k == "volup" else -5))
                 remote.volumeShown.emit(int(round(v["volume"])), v["mute"])     # barre de volume à l'écran
                 return self.reply(200, {"ok": True, "volume": v["volume"], "muet": v["mute"]})
             if u.path == "/notice" and q.get("t"):
