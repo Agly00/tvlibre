@@ -93,7 +93,8 @@
     }
   ],
   "sources": {
-    "comment": "Flux des serveurs Xtream d'abord ; une liste dont le nom ou l'adresse contient « netplus » sert seulement de repli pour les chaînes de la grille.",
-    "fallback": ["netplus"]
+    "comment": "Flux des serveurs Xtream d'abord ; une liste dont le nom ou l'adresse contient « netplus » ou « swisstv » sert seulement de repli pour les chaînes de la grille. « direct » : diffuseurs officiels qui refusent les VPN (lus hors tunnel).",
+    "fallback": ["netplus", "swisstv"],
+    "direct": ["netplus.ch", "rtsinfo-d.akamaized.net", "visualradio-rts"]
   }
 }

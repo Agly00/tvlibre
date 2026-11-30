@@ -72,21 +72,40 @@ def matches(k, keys):
     return any(k.startswith(x[:-1]) if x.endswith("*") else k == x for x in keys)
 
 
+SWISS_NAMES = re.compile(r"(^|[^A-Z])(RTS ?(UN|DEUX|1|2|INFO|SPORT)|RSI ?(LA ?)?[12]|SRF ?(1|2|INFO|ZWEI)|LEMAN ?BLEU|LA ?TELE|"
+                         r"CANAL ?9|CANAL ?ALPHA|CARAC ?TV|TVM ?3|ROUGE ?TV|TELEBIELINGUE|TELE ?TICINO|TELEZ(U|UE)RI|"
+                         r"TELEBASEL|TELEBARN|TELE ?TOP)([^A-Z]|$)")
+CODE_COUNTRY = {"FR": "fr", "FRA": "fr", "CH": "ch", "CHE": "ch", "SUI": "ch", "SUISSE": "ch", "US": "us", "USA": "us",
+                "UK": "uk", "GB": "uk", "EN": "uk", "ENG": "uk"}
+
+
+def _up(s):
+    s = unicodedata.normalize("NFKC", s or "")
+    return "".join(c for c in unicodedata.normalize("NFD", s) if unicodedata.category(c) != "Mn").upper()
+
+
+def _detect(s):
+    u = _up(s)
+    m = re.match(r"^[^A-Z0-9]*[A-Z]{2,3}(?![A-Z0-9])", u)
+    if m:
+        c = CODE_COUNTRY.get("".join(ch for ch in m.group(0) if ch.isalpha()))
+        if c:
+            return c
+    for pat, c in ((r"(^|[^A-Z])TNT([^A-Z]|$)", "fr"), (r"(^|[^A-Z])(FRANCE|FRENCH|FRANCAIS|FRANCAISE)([^A-Z]|$)", "fr"),
+                   (r"(^|[^A-Z])(SUISSE|SWISS|SCHWEIZ|SWITZERLAND)([^A-Z]|$)", "ch"),
+                   (r"(^|[^A-Z])(USA|UNITED STATES|AMERICA|AMERICAN)([^A-Z]|$)", "us"),
+                   (r"(^|[^A-Z])(UK|UNITED KINGDOM|BRITISH|ENGLAND)([^A-Z]|$)", "uk")):
+        if re.search(pat, u):
+            return c
+    return None
+
+
 def country_of(category, name):
-    """Pays d'après la catégorie ou le préfixe du nom (« FR | », « UK: »…)"""
-    for s in (category or "", name or ""):
-        u = fold(s).upper()
-        m = re.match(r"^[^A-Z0-9]*([A-Z]{2,3})(?![A-Z0-9])", u)
-        if m:
-            c = {"FR": "fr", "FRA": "fr", "CH": "ch", "CHE": "ch", "SUI": "ch", "US": "us", "USA": "us",
-                 "UK": "uk", "GB": "uk", "EN": "uk"}.get(m.group(1))
-            if c:
-                return c
-        for pat, c in ((r"FRANCE|FRENCH|FRANCAIS|\bTNT\b", "fr"), (r"SUISSE|SWISS|SCHWEIZ|SWITZERLAND", "ch"),
-                       (r"\bUSA\b|UNITED STATES|AMERICA", "us"), (r"\bUK\b|UNITED KINGDOM|BRITISH", "uk")):
-            if re.search(pat, u):
-                return c
-    return "other"
+    """Pays, règle identique au téléphone (Xtream.swift countryFor) : chaînes suisses connues par leur nom,
+    puis code en tête de la catégorie ou du nom (« FR | », « [FR] », « FR★ »), puis mots (TNT, FRANCE, SUISSE…)"""
+    if SWISS_NAMES.search(_up(name)):
+        return "ch"
+    return _detect(category) or _detect(name) or "other"
 
 
 def is_event(c):

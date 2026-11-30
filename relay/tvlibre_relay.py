@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.21.9"
+VERSION = "1.22.0"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -3555,6 +3555,60 @@ def _resolvers():
     return out + ["103.86.96.100", "103.86.99.100", "1.1.1.1"]     # (DNS NordVPN, puis Cloudflare)
 
 
+DIRECT_NETS_FILE = "/etc/tvlibre/direct-nets"
+
+
+def direct_bypass():
+    """Diffuseurs officiels qui refusent les VPN (Netplus…) : comme sur le téléphone, lus hors tunnel.
+    Les hôtes des listes de repli dont le nom contient un mot « direct » de lineup.json sont résolus, et leurs
+    réseaux (/24) mis dans la liste d'exceptions de NordVPN ; tout le reste continue de passer par le VPN."""
+    try:
+        words = json.load(open(os.path.join(TV_DIR, "lineup.json")))["sources"].get("direct") or ["netplus.ch"]
+        fb = json.load(open("/etc/tvlibre/tv.json")).get("fallback") or []
+    except Exception:
+        return
+    hosts = set()
+    for u in fb:
+        try:
+            req = urllib.request.Request(u, headers={"User-Agent": "VLC/3.0.21 LibVLC/3.0.21"})
+            txt = urllib.request.urlopen(req, timeout=25).read().decode("utf-8", "replace")
+        except Exception:
+            continue
+        for line in txt.splitlines():
+            h = urllib.parse.urlparse(line.strip()).hostname if line.strip().startswith("http") else None
+            if h and any(w in h for w in words):
+                hosts.add(h)
+    nets = set()
+    for h in hosts:
+        try:
+            for ai in socket.getaddrinfo(h, 443, socket.AF_INET):
+                a = ai[4][0].split(".")
+                nets.add("%s.%s.%s.0/24" % tuple(a[:3]))
+        except Exception:
+            pass
+    try:
+        done = set(open(DIRECT_NETS_FILE).read().split())
+    except OSError:
+        done = set()
+    new = sorted(nets - done)
+    for n in new:
+        sh(["nordvpn", "allowlist", "add", "subnet", n], timeout=30)
+    if new:
+        with open(DIRECT_NETS_FILE, "w") as f:
+            f.write("\n".join(sorted(done | nets)) + "\n")
+        log("hors VPN (diffuseurs qui refusent les VPN, comme sur le téléphone) : %s pour %s" % (", ".join(new), ", ".join(sorted(hosts))))
+
+
+def direct_bypass_loop():
+    time.sleep(40)
+    while True:
+        try:
+            direct_bypass()
+        except Exception as e:
+            log("hors VPN : échec", e)
+        time.sleep(1800)
+
+
 def dns_pin_loop():
     time.sleep(30)
     while True:
@@ -4083,6 +4137,7 @@ class Handler(BaseHTTPRequestHandler):
         except OSError as e:
             return self.js({"error": str(e)}, 500)
         log("compte de la télé reçu de", ip)
+        threading.Thread(target=lambda: (direct_bypass() if True else None), daemon=True).start()
         subprocess.run(["systemctl", "try-restart", "tvlibre-tv.service"], capture_output=True, timeout=20)
         return self.js({"ok": True})
 
@@ -4627,6 +4682,7 @@ def main():
     threading.Thread(target=tv_watchdog, daemon=True).start()
     threading.Thread(target=remote_guard, daemon=True).start()
     threading.Thread(target=dns_pin_loop, daemon=True).start()
+    threading.Thread(target=direct_bypass_loop, daemon=True).start()
     # Journaux gardés d'un démarrage à l'autre : après un plantage du Pi, on voit ce qui l'a précédé
     if not os.path.isdir("/var/log/journal"):
         try:
