@@ -2066,6 +2066,16 @@ def serve_remote(remote, player, port=8091):
                 if cat is not None:
                     cat.notice.emit(q["t"][:120])
                 return self.reply(200, {"ok": True})
+            if u.path == "/grille":
+                # grille affichée sur la télé (noms et nombre de flux, sans adresse ni identifiant), pour le tri
+                cat = getattr(remote, "catalog", None)
+                out = []
+                for g in (cat._groups if cat else []):
+                    out.append({"groupe": g["name"], "chaines": [
+                        {"num": c.get("num"), "nom": c.get("name"), "flux": len(c.get("streams") or []),
+                         "netplus": any(x.get("url") and "netplus" in x.get("url", "").lower() for x in c.get("streams") or [])}
+                        for c in cat._channels.get(g["id"], [])]})
+                return self.reply(200, out)
             if u.path == "/mire":
                 remote.mireRequest.emit()
                 return self.reply(200, {"ok": True})

@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.21.6"
+VERSION = "1.21.7"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -3326,6 +3326,17 @@ class DiagMailbox:
                 return c.recv(65536).decode("utf-8", "replace")
             except OSError as e:
                 return "erreur : %s" % e
+        if a == "grille":
+            try:
+                d = json.loads(urllib.request.urlopen("http://127.0.0.1:8091/grille", timeout=10).read())
+            except Exception as e:
+                return "grille indisponible : %s" % e
+            lines = []
+            for g in d:
+                lines.append("## %s (%d)" % (g["groupe"], len(g["chaines"])))
+                for c in g["chaines"]:
+                    lines.append("%s\t%s\t%d flux%s" % (c["num"], c["nom"], c["flux"], " · Netplus" if c["netplus"] else ""))
+            return "\n".join(lines)
         if a == "interface_alpha":
             # dernière image d'interface envoyée à mpv : part des pixels transparents / opaques (lecture seule)
             out = []
