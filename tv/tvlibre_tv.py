@@ -1014,7 +1014,9 @@ LAVF_VOD = "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconn
 LAVF_LIVE = LAVF_VOD + ",reconnect_at_eof=1"
 # HLS (Netplus et autres listes en .m3u8) : sans reconnect_at_eof ni reconnect_streamed, sinon chaque lecture de la
 # liste de segments (finie par nature) relance une connexion en boucle (« parse_playlist error », « Empty segment »)
-LAVF_HLS = "reconnect=1,reconnect_on_network_error=1,reconnect_delay_max=4"
+# (sans « reconnect=1 » non plus : à chaque fin de segment ffmpeg retentait une lecture au-delà de la fin, refusée
+#  en « 416 », un aller-retour perdu par segment au démarrage, vu sur Netplus le 30/11)
+LAVF_HLS = "reconnect_on_network_error=1,reconnect_delay_max=2"
 
 
 class _EndEv:
@@ -1807,6 +1809,9 @@ class Player(QObject):
             live = it.get("kind") == "live"
             hls = live and bool(it.get("url"))         # flux de liste (Netplus…) : HLS ; Xtream : TS continu
             self.mpv.command("set", "stream-lavf-o", LAVF_HLS if hls else (LAVF_LIVE if live else LAVF_VOD))
+            # HLS : analyse des pistes limitée à 1 s (ffmpeg lit sinon ~5 s de chaque rendu, vidéo et son, avant
+            # la première image) ; les autres flux gardent l'analyse par défaut
+            self.mpv.command("set", "demuxer-lavf-analyzeduration", "1" if hls else "0")
             for k, v in (self.LIVE_CACHE if live else self.VOD_CACHE).items():
                 self.mpv.command("set", k, v)
 
