@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.22.1"
+VERSION = "1.22.2"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -3349,6 +3349,13 @@ class DiagMailbox:
                         hosts.setdefault(urllib.parse.urlparse(su).hostname, su)
                     out.append("hôtes des flux : " + ", ".join("%s (%d)" % (h, sum(1 for x in urls if urllib.parse.urlparse(x).hostname == h))
                                                                 for h in list(hosts)[:6]))
+                    nps = [x for x in urls if "netplus" in (urllib.parse.urlparse(x).hostname or "")]
+                    out.append("IPv6 du Pi : " + (sh(["sh", "-c", "ip -6 addr show scope global | grep -c inet6"], timeout=5) or "0").strip()
+                               + " adresse(s) ; " + (sh(["sh", "-c", "getent ahostsv6 viamotionhsi.netplus.ch | head -1"], timeout=10) or "netplus sans IPv6").strip()[:80])
+                    for su in nps[:6:2]:
+                        for fam in ("-4", "-6"):
+                            code = sh(["curl", fam, "-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "8", su], timeout=15)
+                            out.append("  netplus %s (%s) : %s" % (urllib.parse.urlparse(su).path.split("/")[1][:25] if "/" in urllib.parse.urlparse(su).path else "?", fam, (code or "?").strip()))
                     opts = sorted({l.split("=", 1)[0] for l in txt.splitlines() if l.startswith("#EXTVLCOPT")})
                     out.append("options d'en-têtes dans la liste : %s" % (", ".join(opts) or "aucune"))
                     for h, su in list(hosts.items())[:3]:
