@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import http.client, urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.22.8"
+VERSION = "1.22.9"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -3168,8 +3168,8 @@ WantedBy=multi-user.target
                 # cette entrée pour afficher son flux
                 for d in sorted(glob.glob("/dev/cec*")):
                     subprocess.run(["cec-ctl", "-d", d, "--to", "0", "--image-view-on"], capture_output=True, timeout=8)
-                    subprocess.run(["cec-ctl", "-d", d, "--active-source", "phys-addr=" +
-                                    (sh(["cec-ctl", "-d", d, "--phys-addr"]) or "1.0.0.0").split()[-1]],
+                    m = re.search(r"Physical Address\s*:\s*(\S+)", sh(["cec-ctl", "-d", d]) or "")
+                    subprocess.run(["cec-ctl", "-d", d, "--active-source", "phys-addr=" + (m.group(1) if m else "1.0.0.0")],
                                    capture_output=True, timeout=8)
             elif not on and self.active:
                 quiet_since = quiet_since or time.time()
@@ -3326,6 +3326,30 @@ class DiagMailbox:
                 return c.recv(65536).decode("utf-8", "replace")
             except OSError as e:
                 return "erreur : %s" % e
+        if a == "hdmi_forcer":
+            # prise HDMI de la télé déclarée toujours branchée (720p50), même télé éteinte : mpv ne trouve plus jamais
+            # de prise « débranchée » au lancement ; réglage du démarrage du Pi, puis redémarrage (une fois)
+            p = "/boot/firmware/cmdline.txt" if os.path.exists("/boot/firmware/cmdline.txt") else "/boot/cmdline.txt"
+            try:
+                line = open(p).read().strip()
+            except OSError as e:
+                return "cmdline illisible : %s" % e
+            conn = "HDMI-A-2"
+            try:
+                for o in json.load(open("/etc/tvlibre/eglfs.json")).get("outputs", []):
+                    conn = o.get("name") or conn
+            except Exception:
+                pass
+            want = "video=%s:1280x720@50D" % conn
+            if want in line.split():
+                return "déjà en place (%s), rien à faire" % want
+            parts = [x for x in line.split() if not x.startswith("video=%s:" % conn)] + [want]
+            shutil.copy(p, p + ".avant-hdmi")
+            with open(p, "w") as f:
+                f.write(" ".join(parts) + "\n")
+            threading.Thread(target=lambda: (time.sleep(5), force_reboot("prise HDMI forcée « branchée » (%s)" % want)),
+                             daemon=True).start()
+            return "ajouté : %s (sauvegarde %s.avant-hdmi) ; redémarrage du Pi dans 5 s" % (want, p)
         if a == "netplus":
             # liste Netplus envoyée par le téléphone : présente ? téléchargeable par le Pi ? (hôte seul, jamais le jeton)
             try:

@@ -1472,6 +1472,8 @@ class Player(QObject):
         self.liveStuck.connect(self._on_stuck)
         if not demo:
             threading.Thread(target=self._live_watch, daemon=True).start()
+            if DRM_VIDEO:
+                threading.Thread(target=self._hdmi_watch, daemon=True).start()
         if not demo:
             common = dict(
                 audio_device=hdmi_audio_device(),
@@ -1725,6 +1727,31 @@ class Player(QObject):
     # à répondre) : pas d'image 12 s après le lancement d'un flux, ou image figée 8 s en lecture → flux suivant de la
     # chaîne, sans attendre que le serveur coupe (Netplus en HLS qui boucle, serveur muet…). Fait seul, sans choix.
     START_S, FROZEN_S = 12, 8
+
+    def _hdmi_watch(self):
+        """Télé éteinte au lancement : la prise HDMI se dit « débranchée », mpv n'ouvre pas l'écran et ne réessaie
+        jamais (app sans image, 30/11 23:44). Dès que la prise repasse « branchée », mpv est relancé (la lecture
+        reprend). Avec la prise forcée « branchée » au démarrage du Pi, ce cas ne se présente plus, mais reste couvert."""
+        import glob
+        conn = drm_output()[0] if callable(drm_output) else "HDMI-A-2"
+        paths = glob.glob("/sys/class/drm/card*-%s/status" % conn)
+        if not paths:
+            return
+        last = None
+        while True:
+            try:
+                st = open(paths[0]).read().strip()
+            except OSError:
+                st = None
+            if last is not None and st == "connected" and last != "connected" and self.mpv:
+                print("prise HDMI rebranchée (télé allumée) : mpv relancé pour ouvrir l'écran", flush=True)
+                PROBE.event("hdmi rebranché")
+                try:
+                    self.mpv.proc.terminate()          # → relance automatique (_respawn), lecture reprise
+                except Exception:
+                    pass
+            last = st
+            time.sleep(2)
 
     def _live_watch(self):
         last_val, last_move = None, time.time()
@@ -2078,9 +2105,12 @@ class Remote(QObject):
         l'Apple TV), puis demande la veille à la télé et en diffusion générale ; réponses notées par la sonde."""
         import glob
         for d in sorted(glob.glob("/dev/cec*")):
-            pa = _sh(["cec-ctl", "-d", d, "--phys-addr"], timeout=8) or ""
-            m = re.search(r"(\d+\.\d+\.\d+\.\d+)", pa)
-            if not m or m.group(1) == "15.15.15.15" or m.group(1) == "f.f.f.f":
+            # (adresse physique lue dans l'état de l'adaptateur ; « --phys-addr » sert à la CHANGER : rien n'était
+            #  envoyé, d'où « Veille » sans effet sur la télé, vu le 30/11)
+            pa = _sh(["cec-ctl", "-d", d], timeout=8) or ""
+            m = re.search(r"Physical Address\s*:\s*([0-9a-f]+\.[0-9a-f]+\.[0-9a-f]+\.[0-9a-f]+)", pa)
+            if not m or m.group(1) in ("15.15.15.15", "f.f.f.f"):
+                PROBE.write("veille télé (HDMI-CEC)", prise=d, adresse=m.group(1) if m else "introuvable")
                 continue                                    # prise sans télé
             out = []
             out.append(_sh(["cec-ctl", "-d", d, "--active-source", "phys-addr=" + m.group(1)], timeout=8))
