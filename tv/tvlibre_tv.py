@@ -1275,14 +1275,19 @@ class UiOverlay(QObject):
                 img = self.win.grabWindow()
             finally:
                 self.grabbing = False
-            osd = getattr(self, "osd", None)
-            if osd and (img.width(), img.height()) != osd:        # interface dessinée en 1080p, écran en 720p
-                img = img.scaled(osd[0], osd[1], Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
             if not getattr(self, "_fmt_noted", False):
                 self._fmt_noted = True
                 print("interface : image %s, alpha %s" % (img.format(), img.hasAlphaChannel()), flush=True)
-            if img.format() != QImage.Format_ARGB32_Premultiplied:
-                img = img.convertToFormat(QImage.Format_ARGB32_Premultiplied)   # = BGRA prémultiplié
+            # Fond de l'interface = couleur clé (#010001) rendue transparente ici : sur le Pi, Qt hors écran dessine
+            # sans canal alpha (RGB32, relevé du 30/11), d'où un fond noir derrière le bandeau et le volume
+            from PySide6.QtGui import qRgb
+            mask = img.createMaskFromColor(qRgb(1, 0, 1), Qt.MaskOutColor).convertToFormat(QImage.Format_Grayscale8)
+            img = img.convertToFormat(QImage.Format_ARGB32)
+            img.setAlphaChannel(mask)
+            img = img.convertToFormat(QImage.Format_ARGB32_Premultiplied)   # = BGRA prémultiplié
+            osd = getattr(self, "osd", None)
+            if osd and (img.width(), img.height()) != osd:        # interface dessinée en 1080p, écran en 720p
+                img = img.scaled(osd[0], osd[1], Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
             data = bytes(img.constBits())[: img.sizeInBytes()]
             sig = zlib.crc32(data)
             if sig == self.last:                # rien n'a changé à l'écran : mpv n'a rien à refaire

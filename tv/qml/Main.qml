@@ -9,7 +9,7 @@ Window {
     width: 1920; height: 1080
     visibility: (demoMode || offscreenUi) ? Window.Windowed : Window.FullScreen
     // (vidéo à part sous l'interface : fond transparent, sinon il la cacherait)
-    color: externalVideo ? "transparent" : "black"
+    color: offscreenUi ? "#010001" : (externalVideo ? "transparent" : "black")   // (#010001 : clé rendue transparente avant mpv)
     // Vidéo à part : pendant la lecture sans rien à montrer par-dessus, l'interface se retire (cage affiche la
     // vidéo seule, sans recomposition ; flashs noirs et saccades vus avec l'interface transparente au-dessus)
     readonly property bool overlayNeeded: mode === "menu" || bannerVisible || player.paused || remote.updateReady
