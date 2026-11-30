@@ -1278,6 +1278,9 @@ class UiOverlay(QObject):
             osd = getattr(self, "osd", None)
             if osd and (img.width(), img.height()) != osd:        # interface dessinée en 1080p, écran en 720p
                 img = img.scaled(osd[0], osd[1], Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+            if not getattr(self, "_fmt_noted", False):
+                self._fmt_noted = True
+                print("interface : image %s, alpha %s" % (img.format(), img.hasAlphaChannel()), flush=True)
             if img.format() != QImage.Format_ARGB32_Premultiplied:
                 img = img.convertToFormat(QImage.Format_ARGB32_Premultiplied)   # = BGRA prémultiplié
             data = bytes(img.constBits())[: img.sizeInBytes()]
@@ -2134,6 +2137,12 @@ def main():
         if not DRM_VIDEO:
             wayland_screen()                              # 1080p 50 Hz avant d'ouvrir la vidéo
         QQuickWindow.setDefaultAlphaBuffer(True)          # interface transparente : la vidéo de mpv se voit dessous
+        # (et surface avec canal alpha pour toutes les fenêtres : sur le Pi, l'image d'interface sortait 100 % opaque,
+        #  fond noir derrière le bandeau, relevé du 30/11 ; sans alpha, la plateforme hors écran dessine en RGB32)
+        from PySide6.QtGui import QSurfaceFormat
+        f = QSurfaceFormat.defaultFormat()
+        f.setAlphaBufferSize(8)
+        QSurfaceFormat.setDefaultFormat(f)
     elif not args.demo:
         QQuickWindow.setGraphicsApi(QSGRendererInterface.GraphicsApi.OpenGL)   # mpv dessine en OpenGL
     app = QGuiApplication(sys.argv)
