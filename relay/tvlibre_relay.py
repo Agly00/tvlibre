@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.22.0"
+VERSION = "1.22.1"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -3349,14 +3349,21 @@ class DiagMailbox:
                         hosts.setdefault(urllib.parse.urlparse(su).hostname, su)
                     out.append("hôtes des flux : " + ", ".join("%s (%d)" % (h, sum(1 for x in urls if urllib.parse.urlparse(x).hostname == h))
                                                                 for h in list(hosts)[:6]))
+                    opts = sorted({l.split("=", 1)[0] for l in txt.splitlines() if l.startswith("#EXTVLCOPT")})
+                    out.append("options d'en-têtes dans la liste : %s" % (", ".join(opts) or "aucune"))
                     for h, su in list(hosts.items())[:3]:
-                        t1 = time.time()
-                        try:
-                            r = urllib.request.urlopen(urllib.request.Request(su, headers={"User-Agent": "VLC/3.0.21 LibVLC/3.0.21"}), timeout=10)
-                            n = len(r.read(65536))
-                            out.append("  flux sur %s : HTTP %d, %d octets en %.1f s" % (h, r.status, n, time.time() - t1))
-                        except Exception as e:
-                            out.append("  flux sur %s : ÉCHEC (%s)" % (h, mask_secrets(str(e))[:120]))
+                        for label, hdr in (("VLC", {"User-Agent": "VLC/3.0.21 LibVLC/3.0.21"}),
+                                           ("iPhone", {"User-Agent": "AppleCoreMedia/1.0.0.22B83 (iPhone; U; CPU OS 18_1 like Mac OS X; fr_ch)"}),
+                                           ("sans", {})):
+                            t1 = time.time()
+                            try:
+                                r = urllib.request.urlopen(urllib.request.Request(su, headers=hdr), timeout=10)
+                                n = len(r.read(65536))
+                                out.append("  flux sur %s (%s) : HTTP %d, %d octets en %.1f s" % (h, label, r.status, n, time.time() - t1))
+                            except Exception as e:
+                                out.append("  flux sur %s (%s) : ÉCHEC (%s)" % (h, label, mask_secrets(str(e))[:120]))
+                            if "netplus" not in h:
+                                break
                 except Exception as e:
                     out.append("%s : ÉCHEC après %.1f s (%s)" % (host, time.time() - t0, mask_secrets(str(e))[:150]))
             out.append("VPN : " + (sh(["nordvpn", "status"], timeout=20) or "?").split("\n")[0])
