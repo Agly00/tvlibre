@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.21.8"
+VERSION = "1.21.9"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -3342,6 +3342,21 @@ class DiagMailbox:
                     req = urllib.request.Request(u, headers={"User-Agent": "VLC/3.0.21 LibVLC/3.0.21"})
                     txt = urllib.request.urlopen(req, timeout=25).read().decode("utf-8", "replace")
                     out.append("%s : téléchargée en %.1f s, %d chaînes" % (host, time.time() - t0, txt.count("#EXTINF")))
+                    # deux flux de la liste essayés par la route actuelle (VPN) : le serveur les donne-t-il ?
+                    urls = [l.strip() for l in txt.splitlines() if l.strip().startswith("http")]
+                    hosts = {}
+                    for su in urls:
+                        hosts.setdefault(urllib.parse.urlparse(su).hostname, su)
+                    out.append("hôtes des flux : " + ", ".join("%s (%d)" % (h, sum(1 for x in urls if urllib.parse.urlparse(x).hostname == h))
+                                                                for h in list(hosts)[:6]))
+                    for h, su in list(hosts.items())[:3]:
+                        t1 = time.time()
+                        try:
+                            r = urllib.request.urlopen(urllib.request.Request(su, headers={"User-Agent": "VLC/3.0.21 LibVLC/3.0.21"}), timeout=10)
+                            n = len(r.read(65536))
+                            out.append("  flux sur %s : HTTP %d, %d octets en %.1f s" % (h, r.status, n, time.time() - t1))
+                        except Exception as e:
+                            out.append("  flux sur %s : ÉCHEC (%s)" % (h, mask_secrets(str(e))[:120]))
                 except Exception as e:
                     out.append("%s : ÉCHEC après %.1f s (%s)" % (host, time.time() - t0, mask_secrets(str(e))[:150]))
             out.append("VPN : " + (sh(["nordvpn", "status"], timeout=20) or "?").split("\n")[0])
