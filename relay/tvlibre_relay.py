@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.21.1"
+VERSION = "1.21.2"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -3242,7 +3242,7 @@ for card in sorted(glob.glob('/dev/dri/card*')):
 print('\n'.join(out))
 st=[p for p in glob.glob('/sys/kernel/debug/dri/*/state') if 'plane' in open(p).read()][0]
 seen=set(); t0=time.time()
-while time.time()-t0<20:
+while time.time()-t0<90:
     txt=open(st).read()
     blocks=[b for b in re.split(r'(?=plane\[)',txt) if b.startswith('plane[') and 'fb=0' not in b.split('\n')[2]]
     key=tuple(re.sub(r'fb=\d+','',b) for b in blocks)
@@ -3250,7 +3250,7 @@ while time.time()-t0<20:
         seen.add(key); print('--- couches actives (%.1f s) ---'%(time.time()-t0))
         for b in blocks: print('\n'.join(l for l in b.strip().split('\n') if re.search(r'plane\[|crtc=|format|zpos|alpha|blend|crtc-pos|src-pos|normalized',l)))
     time.sleep(0.2)
-if not seen: print('aucun moment avec 2 couches actives en 20 s (afficher le bandeau ou le volume pendant le relevé)')
+if not seen: print('aucun moment avec 2 couches actives en 90 s (afficher le bandeau ou le volume pendant le relevé)')
 """
 
 
@@ -3327,7 +3327,7 @@ class DiagMailbox:
             except OSError as e:
                 return "erreur : %s" % e
         if a == "couches":
-            return sh(["python3", "-c", LAYERS_PROBE], timeout=60)
+            return sh(["python3", "-c", LAYERS_PROBE], timeout=120)
         if a == "releve_sortie":
             return sh(["python3", "-c", OUTPUT_PROBE], timeout=40)
         if a == "mire":
