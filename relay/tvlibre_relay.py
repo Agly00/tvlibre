@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import http.client, urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.22.9"
+VERSION = "1.23.0"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -3340,10 +3340,13 @@ class DiagMailbox:
                     conn = o.get("name") or conn
             except Exception:
                 pass
+            m = re.match(r"^HDMI-?(\d)$", conn)               # nom eglfs (« HDMI2 ») → nom du noyau (« HDMI-A-2 »)
+            if m:
+                conn = "HDMI-A-%s" % m.group(1)
             want = "video=%s:1280x720@50D" % conn
             if want in line.split():
                 return "déjà en place (%s), rien à faire" % want
-            parts = [x for x in line.split() if not x.startswith("video=%s:" % conn)] + [want]
+            parts = [x for x in line.split() if not re.match(r"video=HDMI", x)] + [want]
             shutil.copy(p, p + ".avant-hdmi")
             with open(p, "w") as f:
                 f.write(" ".join(parts) + "\n")
