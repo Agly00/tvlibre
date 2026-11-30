@@ -147,7 +147,7 @@ Window {
     function liveKey(k) {
         if (k === "up" || k === "down") {
             if (liveList.length < 2) return
-            liveIndex = (liveIndex + (k === "up" ? -1 : 1) + liveList.length) % liveList.length
+            liveIndex = (liveIndex + (k === "up" ? 1 : -1) + liveList.length) % liveList.length
             player.play(liveList[liveIndex]); showBanner()
         } else if (k === "left" || k === "right") {
             var n = catalog.groups.length
