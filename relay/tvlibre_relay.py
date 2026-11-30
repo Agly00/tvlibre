@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.21.3"
+VERSION = "1.21.4"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -3326,6 +3326,20 @@ class DiagMailbox:
                 return c.recv(65536).decode("utf-8", "replace")
             except OSError as e:
                 return "erreur : %s" % e
+        if a == "interface_alpha":
+            # dernière image d'interface envoyée à mpv : part des pixels transparents / opaques (lecture seule)
+            out = []
+            for f in sorted(glob.glob("/dev/shm/tvlibre-ui-*.bgra"), key=os.path.getmtime):
+                try:
+                    data = open(f, "rb").read()
+                    al = data[3::4]
+                    n = len(al) or 1
+                    out.append("%s : %d octets, modifié il y a %.0f s · alpha 0 : %.1f %% · alpha 255 : %.1f %% · autre : %.1f %%" % (
+                        os.path.basename(f), len(data), time.time() - os.path.getmtime(f), 100 * al.count(0) / n,
+                        100 * al.count(255) / n, 100 * (n - al.count(0) - al.count(255)) / n))
+                except OSError as e:
+                    out.append("%s : %s" % (f, e))
+            return "\n".join(out) or "aucune image d'interface en mémoire"
         if a == "couches":
             return sh(["python3", "-c", LAYERS_PROBE], timeout=120)
         if a == "releve_sortie":
