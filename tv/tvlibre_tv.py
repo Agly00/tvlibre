@@ -999,6 +999,9 @@ def hdmi_audio_device():
 # l'app iPhone) ; en direct, une fin de flux est traitée comme une coupure.
 LAVF_VOD = "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=4"
 LAVF_LIVE = LAVF_VOD + ",reconnect_at_eof=1"
+# HLS (Netplus et autres listes en .m3u8) : sans reconnect_at_eof ni reconnect_streamed, sinon chaque lecture de la
+# liste de segments (finie par nature) relance une connexion en boucle (« parse_playlist error », « Empty segment »)
+LAVF_HLS = "reconnect=1,reconnect_on_network_error=1,reconnect_delay_max=4"
 
 
 class _EndEv:
@@ -1429,6 +1432,7 @@ def save_volume(v):
 
 class Player(QObject):
     streamFailed = Signal()
+    liveStuck = Signal(str)
     ended = Signal(str)
     mpvDied = Signal()
     qualityLow = Signal()
@@ -1448,6 +1452,11 @@ class Player(QObject):
         self.external = EXTERNAL_VIDEO and not demo
         self._recon = []
         self._cur_url = None
+        self._t_load = 0.0                      # début du chargement du flux en cours (direct)
+        self._cycles = 0
+        self.liveStuck.connect(self._on_stuck)
+        if not demo:
+            threading.Thread(target=self._live_watch, daemon=True).start()
         if not demo:
             common = dict(
                 audio_device=hdmi_audio_device(),
@@ -1545,6 +1554,7 @@ class Player(QObject):
             except Exception:
                 pass
         self._cur_url, self._recon = url, []
+        self._t_load, self._cycles = time.time(), 0
         if url and self.mpv:
             self._lavf(it)
             self.mpv.play(url) if not start else self.mpv.loadfile(url, start="%.1f" % start)
@@ -1696,6 +1706,55 @@ class Player(QObject):
         threading.Thread(target=lambda: _quiet(lambda: urllib.request.urlopen(
             RELAY + "/diag/panne?source=" + source, timeout=150).read()), daemon=True).start()
 
+    # Direct : aucun blocage ne doit rester à l'écran. Surveillance hors de l'interface (mpv peut mettre des secondes
+    # à répondre) : pas d'image 12 s après le lancement d'un flux, ou image figée 8 s en lecture → flux suivant de la
+    # chaîne, sans attendre que le serveur coupe (Netplus en HLS qui boucle, serveur muet…). Fait seul, sans choix.
+    START_S, FROZEN_S = 12, 8
+
+    def _live_watch(self):
+        last_val, last_move = None, time.time()
+        while True:
+            time.sleep(1)
+            it, m = self._item, self.mpv
+            if not (self._playing and it and it.get("kind") == "live" and m) or self._paused:
+                last_val, last_move = None, time.time()
+                continue
+            try:
+                v = (m.get("estimated-frame-number"), m.get("time-pos"))
+            except Exception:
+                v = None
+            now = time.time()
+            if v != last_val and v is not None and any(x is not None for x in v):
+                last_val, last_move = v, now
+            if last_move < self._t_load:
+                last_move = self._t_load
+            started = last_val is not None and any(x is not None for x in last_val)
+            idle = now - last_move
+            if (not started and now - self._t_load > self.START_S) or (started and idle > self.FROZEN_S):
+                why = "pas d'image après %d s" % self.START_S if not started else "image figée depuis %.0f s" % idle
+                self._t_load = now + 30                  # (pas de second signal avant que le flux suivant ait sa chance)
+                last_val, last_move = None, now + 30
+                self.liveStuck.emit(why)
+
+    def _on_stuck(self, why):
+        it = self._item
+        if not (self._playing and it and it.get("kind") == "live"):
+            return
+        st = it.get("streams") or []
+        PROBE.event("direct bloqué", raison=why, flux=it.get("_tried", 1), sur=len(st))
+        print("direct bloqué (%s) : flux suivant" % why, flush=True)
+        self._recon = []
+        if it.get("_tried", 1) >= len(st):            # tous essayés : on repart du premier (au plus 2 tours)
+            self._cycles += 1
+            if self._cycles > 2 or len(st) < 2:
+                self._t_load = time.time()
+                if self.mpv and self._cur_url:
+                    self.mpv.play(self._cur_url)
+                return
+            it["_tried"] = 0
+        self._t_load = time.time()
+        self._next_stream()
+
     def _on_end(self, why):
         """Fin de lecture inattendue. Direct : le serveur coupe régulièrement la connexion, on se reconnecte au même flux
         (jusqu'à 3 fois par minute), puis on passe au flux suivant de la chaîne."""
@@ -1710,6 +1769,7 @@ class Player(QObject):
             if len(self._recon) < 3:
                 self._recon.append(now)
                 PROBE.event("reconnexion", raison=why, essai=len(self._recon))
+                self._t_load = time.time()
                 self.mpv.play(self._cur_url)
                 return
             self._recon = []
@@ -1732,7 +1792,8 @@ class Player(QObject):
     def _lavf(self, it):
         if self.mpv and self.external:
             live = it.get("kind") == "live"
-            self.mpv.command("set", "stream-lavf-o", LAVF_LIVE if live else LAVF_VOD)
+            hls = live and bool(it.get("url"))         # flux de liste (Netplus…) : HLS ; Xtream : TS continu
+            self.mpv.command("set", "stream-lavf-o", LAVF_HLS if hls else (LAVF_LIVE if live else LAVF_VOD))
             for k, v in (self.LIVE_CACHE if live else self.VOD_CACHE).items():
                 self.mpv.command("set", k, v)
 
@@ -1746,6 +1807,8 @@ class Player(QObject):
             it["id"], it["url"] = st[tried]["id"], st[tried]["url"]
             PROBE.event("flux suivant", essai=tried + 1, sur=len(st))
             if self.mpv:
+                self._lavf(it)                         # (Netplus ↔ Xtream : options réseau du bon type de flux)
+                self._t_load = time.time()
                 self._cur_url = it["url"] or self.xt.live_url(it["id"])
                 self.mpv.play(self._cur_url)
             self.changed.emit()
