@@ -46,6 +46,23 @@ Window {
     property string noticeText: ""
     function openMovie(it) { detailItem = it; detailInfo = ({}); detailBtn = 0; area = "detail"; catalog.requestInfo(it.id) }
     property var openSeries: null
+    // Catégorie entière (« Tout (N) ») : ouverte depuis le nom de la rangée
+    property var allList: []
+    property string allTitle: ""
+    property int allIndex: 0
+    readonly property int allCols: 7
+    property string backArea: "rows"         // où revenir en quittant une fiche (rangée ou catégorie entière)
+    function openAll(r) {
+        allList = r.key ? catalog.allItems(r.key) : r.items; allTitle = r.title + "  ·  " + allList.length
+        allIndex = 0; area = "all"
+    }
+    function openItem(it) {
+        if (!it) return
+        if (it.kind === "series") { openSeries = it; seriesEpisodes = catalog.episodes(it.id); epIndex = 0; area = "episodes" }
+        else if (it.kind === "live") { player.play(it); mode = "live"; showBanner() }
+        else if (it.kind === "movie") openMovie(it)
+        else { player.play(it); mode = "vod"; showBanner() }
+    }
     property var seriesEpisodes: []
     property int epIndex: 0
     property int epgTick: 0
@@ -179,17 +196,17 @@ Window {
             if (k === "left") detailBtn = 0
             else if (k === "right") detailBtn = 1
             else if (k === "ok" || k === "play") {
-                if (detailBtn === 0) { var it = detailItem; area = "rows"; detailItem = null; player.play(it); mode = "vod"; showBanner() }
+                if (detailBtn === 0) { var it = detailItem; area = backArea; detailItem = null; player.play(it); mode = "vod"; showBanner() }
                 else catalog.download(detailItem)
             }
-            else if (k === "back") { area = "rows"; detailItem = null }
+            else if (k === "back") { area = backArea; detailItem = null }
             return
         }
         if (area === "episodes") {
             if (k === "up") epIndex = Math.max(0, epIndex - 1)
             else if (k === "down") epIndex = Math.min(seriesEpisodes.length - 1, epIndex + 1)
             else if (k === "ok" && seriesEpisodes.length) { player.play(seriesEpisodes[epIndex]); mode = "vod"; showBanner() }
-            else if (k === "back" || k === "left") { openSeries = null; area = "rows" }
+            else if (k === "back" || k === "left") { openSeries = null; area = backArea }
             return
         }
         if (area === "rail") {
@@ -218,21 +235,34 @@ Window {
             return
         }
         if (area === "guide") return guideKey(k)
+        if (area === "rowtitle") {               // nom de la rangée sélectionné : OK ouvre la catégorie entière
+            var rt = rows[rowIndex]
+            if (!rt) { area = "rail"; return }
+            if (k === "right") area = "rows"
+            else if (k === "up") rowIndex = Math.max(0, rowIndex - 1)
+            else if (k === "down") rowIndex = Math.min(rows.length - 1, rowIndex + 1)
+            else if (k === "ok") { backArea = "all"; openAll(rt) }
+            else if (k === "left" || k === "back") area = "rail"
+            return
+        }
+        if (area === "all") {
+            var n2 = allList.length
+            if (k === "left") { if (allIndex % allCols === 0) area = "rowtitle"; else allIndex-- }
+            else if (k === "right") allIndex = Math.min(n2 - 1, allIndex + 1)
+            else if (k === "up") { if (allIndex >= allCols) allIndex -= allCols }
+            else if (k === "down") allIndex = Math.min(n2 - 1, allIndex + allCols)
+            else if (k === "ok") { backArea = "all"; openItem(allList[allIndex]) }
+            else if (k === "back") { backArea = "rows"; area = "rowtitle" }
+            return
+        }
         if (area === "rows") {
             var r = rows[rowIndex]
             if (!r) { area = "rail"; return }
-            if (k === "left") { if (col(rowIndex) === 0) area = "rail"; else setCol(rowIndex, col(rowIndex) - 1) }
+            if (k === "left") { if (col(rowIndex) === 0) area = "rowtitle"; else setCol(rowIndex, col(rowIndex) - 1) }
             else if (k === "right") setCol(rowIndex, Math.min(r.items.length - 1, col(rowIndex) + 1))
             else if (k === "up") rowIndex = Math.max(0, rowIndex - 1)
             else if (k === "down") rowIndex = Math.min(rows.length - 1, rowIndex + 1)
-            else if (k === "ok") {
-                var it = r.items[col(rowIndex)]
-                if (!it) return
-                if (it.kind === "series") { openSeries = it; seriesEpisodes = catalog.episodes(it.id); epIndex = 0; area = "episodes" }
-                else if (it.kind === "live") { player.play(it); mode = "live"; showBanner() }
-                else if (it.kind === "movie") openMovie(it)
-                else { player.play(it); mode = "vod"; showBanner() }
-            }
+            else if (k === "ok") { backArea = "rows"; openItem(r.items[col(rowIndex)]) }
             else if (k === "back") area = "rail"
         }
     }
@@ -461,7 +491,7 @@ Window {
                 ListView {
                     id: rowsView
                     anchors.fill: parent
-                    visible: (page === 1 || page === 2 || page === 5) && !catalog.loading
+                    visible: (page === 1 || page === 2 || page === 5) && !catalog.loading && area !== "all"
                     model: rows
                     currentIndex: rowIndex
                     spacing: 30; clip: true
@@ -472,7 +502,17 @@ Window {
                         id: rowItem
                         property int r: index
                         width: rowsView.width; spacing: 14
-                        Text { text: modelData.title; color: fg; font.pixelSize: 30; font.weight: Font.DemiBold }
+                        Rectangle {
+                            property bool tsel: rowItem.r === rowIndex && area === "rowtitle"
+                            width: titleTxt.implicitWidth + 28; height: titleTxt.implicitHeight + 10; radius: 10
+                            color: tsel ? "white" : "transparent"
+                            Text {
+                                id: titleTxt; x: 14; y: 5
+                                text: modelData.title + ((modelData.total || 0) > (modelData.items || []).length
+                                      ? "   ·  Tout (" + modelData.total + ")  ›" : "")
+                                color: parent.tsel ? "black" : fg; font.pixelSize: 30; font.weight: Font.DemiBold
+                            }
+                        }
                         ListView {
                             width: parent.width; height: 380
                             orientation: ListView.Horizontal; spacing: 24
@@ -505,6 +545,45 @@ Window {
                                     y: 350; width: 220; elide: Text.ElideRight; text: modelData.name
                                     color: sel ? fg : dim; font.pixelSize: 21
                                 }
+                            }
+                        }
+                    }
+                }
+
+                // -------- Catégorie entière (« Tout (N) »)
+                Item {
+                    anchors.fill: parent
+                    visible: area === "all" || (backArea === "all" && (area === "detail" || area === "episodes"))
+                    Text { id: allHead; text: allTitle; color: fg; font.pixelSize: 34; font.weight: Font.DemiBold }
+                    GridView {
+                        id: allGrid
+                        anchors.top: allHead.bottom; anchors.topMargin: 20
+                        anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
+                        cellWidth: width / allCols; cellHeight: cellWidth * 1.75
+                        model: allList; currentIndex: allIndex; clip: true
+                        highlightMoveDuration: 200
+                        preferredHighlightBegin: 0; preferredHighlightEnd: cellHeight * 1.2
+                        highlightRangeMode: GridView.ApplyRange
+                        cacheBuffer: 0
+                        delegate: Item {
+                            width: allGrid.cellWidth; height: allGrid.cellHeight
+                            property bool sel: index === allIndex && area === "all"
+                            Rectangle {
+                                x: 10; y: 10; width: parent.width - 20; height: (parent.width - 20) * 1.5; radius: 12; clip: true
+                                color: Qt.hsla(modelData.hue || 0.55, 0.4, 0.3, 1)
+                                border.width: sel ? 5 : 0; border.color: "white"
+                                scale: sel ? 1.06 : 1
+                                Image { anchors.fill: parent; source: modelData.poster || ""; fillMode: Image.PreserveAspectCrop
+                                        asynchronous: true; sourceSize.width: 240 }
+                                Text {
+                                    visible: !modelData.poster; anchors.fill: parent; anchors.margins: 12
+                                    text: modelData.name; color: "white"; wrapMode: Text.WordWrap
+                                    font.pixelSize: 22; font.weight: Font.Bold; verticalAlignment: Text.AlignBottom
+                                }
+                            }
+                            Text {
+                                x: 10; y: (parent.width - 20) * 1.5 + 18; width: parent.width - 20; elide: Text.ElideRight
+                                text: modelData.name; color: sel ? fg : dim; font.pixelSize: 19
                             }
                         }
                     }

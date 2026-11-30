@@ -246,8 +246,13 @@ class Catalog(QObject):
                 "ext": v.get("container_extension") or "mp4", "kind": "movie", "added": int(v.get("added") or 0)})
         self._all_movies = sum(rows.values(), [])
         recent = sorted(self._all_movies, key=lambda m: -m["added"])[:40]
-        self._movie_rows = [{"title": "Ajoutés récemment", "items": recent}] + [
-            {"title": vcats.get(k, "Films"), "items": v[:100]} for k, v in rows.items()]   # toutes les catégories
+        # rangées : les 100 premiers pour la fluidité ; la catégorie entière via « Tout (N) » (nom de la rangée)
+        self._full = {}
+        self._movie_rows = [{"title": "Ajoutés récemment", "items": recent, "total": len(recent), "key": "m:recent"}]
+        self._full["m:recent"] = recent
+        for k, v in rows.items():
+            self._full["m:" + k] = v
+            self._movie_rows.append({"title": vcats.get(k, "Films"), "items": v[:100], "total": len(v), "key": "m:" + k})
         scats = {str(c["category_id"]): c.get("category_name") for c in (self.xt.api("get_series_categories") or [])}
         series = self.xt.api("get_series") or []
         srows = {}
@@ -255,7 +260,10 @@ class Catalog(QObject):
             srows.setdefault(str(s.get("category_id")), []).append({
                 "id": str(s.get("series_id")), "name": s.get("name") or "", "poster": s.get("cover") or "", "kind": "series"})
         self._all_series = sum(srows.values(), [])
-        self._series_rows = [{"title": scats.get(k, "Séries"), "items": v[:100]} for k, v in srows.items()]
+        self._series_rows = []
+        for k, v in srows.items():
+            self._full["s:" + k] = v
+            self._series_rows.append({"title": scats.get(k, "Séries"), "items": v[:100], "total": len(v), "key": "s:" + k})
 
     def _load_fallback(self):
         """Liste Netplus (M3U) : repli pour les chaînes de la grille"""
@@ -367,6 +375,11 @@ class Catalog(QObject):
     @Property("QVariantList", notify=changed)
     def seriesRows(self):
         return self._series_rows
+
+    @Slot(str, result="QVariantList")
+    def allItems(self, key):
+        """Catégorie entière (ouverte depuis le nom de la rangée), comme « Tout (N) » sur le téléphone"""
+        return list(getattr(self, "_full", {}).get(key, []))
 
     # -- recherche (texte tapé sur le téléphone) --
     @Slot(str)
