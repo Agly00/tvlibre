@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import http.client, urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.24.7"
+VERSION = "1.24.8"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -4067,28 +4067,8 @@ def logo_prefetch():
             got += 1
         else:
             failed.append((cands[0], path(cands[0])))
-    direct = 0
-    if failed:
-        ips = set()
-        for u, _ in failed:
-            h = urllib.parse.urlparse(u).hostname or ""
-            try:
-                for ai in socket.getaddrinfo(h, 443, socket.AF_INET):
-                    ips.add(ai[4][0])
-            except Exception:
-                pass
-        ips = sorted(ips)[:20]
-        for ip in ips:
-            sh(["nordvpn", "allowlist", "add", "subnet", ip + "/32"], timeout=30)
-        try:
-            for u, p in failed:
-                if _logo_fetch(u, p):
-                    direct += 1
-        finally:
-            for ip in ips:
-                sh(["nordvpn", "allowlist", "remove", "subnet", ip + "/32"], timeout=30)
-    log("logos gardés sur la carte : %d par le VPN, %d une seule fois hors VPN, %d introuvables" % (
-        got, direct, len(failed) - direct))
+    direct = 0                                  # (règle stricte, 2/12 : jamais hors VPN pour les logos)
+    log("logos gardés sur la carte : %d par le VPN, %d introuvables (le VPN seulement, règle stricte)" % (got, len(failed)))
     try:
         urllib.request.urlopen("http://127.0.0.1:8091/logos/rafraichir", timeout=10).read()
     except Exception:
