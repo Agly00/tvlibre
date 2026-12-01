@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import http.client, urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.23.8"
+VERSION = "1.23.9"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -3345,8 +3345,10 @@ class DiagMailbox:
         if a == "vpn_changer":
             old, new = _vpn_switch()
             PANNE["last_switch"] = time.time()
-            u = _logo_sample()
-            return "serveur VPN %s → %s ; logos du fournisseur : %s" % (old, new, ("OK" if _logo_ok(u) else "toujours muets") if u else "?")
+            return "serveur VPN %s → %s" % (old, new)
+        if a == "logos_garder":
+            n = logo_prefetch()
+            return "logos : %s (détail dans le journal du relais)" % ("grille indisponible" if n is None else "%d nouveaux" % n)
         if a == "logos":
             # logos des chaînes (Xtream) : quelques-uns téléchargés depuis le Pi, réponse exacte de chaque site
             try:
@@ -3964,26 +3966,80 @@ def _logo_ok(u):
     return r.stdout.strip() not in ("", "000")
 
 
+LOGO_DIR = "/var/lib/tvlibre/logos"
+
+
+def _logo_fetch(u, path):
+    r = subprocess.run(["curl", "-sfL", "--max-time", "12", "-A", "Mozilla/5.0", "-o", path + ".part", u],
+                       capture_output=True, timeout=20)
+    if r.returncode == 0 and os.path.exists(path + ".part") and os.path.getsize(path + ".part") > 0:
+        os.replace(path + ".part", path)
+        return True
+    try:
+        os.remove(path + ".part")
+    except OSError:
+        pass
+    return False
+
+
+def logo_prefetch():
+    """Logos de la grille gardés une fois pour toutes sur la carte. D'abord par le VPN ; les sites qui ne répondent
+    pas par le VPN (serveur de logos du fournisseur, qui bloque des serveurs NordVPN) sont lus une seule fois hors
+    VPN, comme le téléphone qui charge ses logos hors VPN, puis l'exception est retirée."""
+    import hashlib
+    try:
+        d = json.loads(urllib.request.urlopen("http://127.0.0.1:8091/grille", timeout=10).read())
+    except Exception:
+        return None
+    urls = sorted({c.get("logo") for g in d for c in g["chaines"] if (c.get("logo") or "").startswith("http")})
+    os.makedirs(LOGO_DIR, exist_ok=True)
+    todo = [(u, os.path.join(LOGO_DIR, hashlib.sha1(u.encode()).hexdigest() + ".img")) for u in urls]
+    todo = [(u, p) for u, p in todo if not os.path.exists(p)]
+    if not todo:
+        return 0
+    got, failed = 0, []
+    for u, p in todo:
+        if _logo_fetch(u, p):
+            got += 1
+        else:
+            failed.append((u, p))
+    direct = 0
+    if failed:
+        ips = set()
+        for u, _ in failed:
+            h = urllib.parse.urlparse(u).hostname or ""
+            try:
+                for ai in socket.getaddrinfo(h, 443, socket.AF_INET):
+                    ips.add(ai[4][0])
+            except Exception:
+                pass
+        ips = sorted(ips)[:20]
+        for ip in ips:
+            sh(["nordvpn", "allowlist", "add", "subnet", ip + "/32"], timeout=30)
+        try:
+            for u, p in failed:
+                if _logo_fetch(u, p):
+                    direct += 1
+        finally:
+            for ip in ips:
+                sh(["nordvpn", "allowlist", "remove", "subnet", ip + "/32"], timeout=30)
+    log("logos gardés sur la carte : %d par le VPN, %d une seule fois hors VPN, %d introuvables" % (
+        got, direct, len(failed) - direct))
+    try:
+        urllib.request.urlopen("http://127.0.0.1:8091/logos/rafraichir", timeout=10).read()
+    except Exception:
+        pass
+    return got + direct
+
+
 def logo_watch_loop():
-    time.sleep(90)
+    time.sleep(120)
     while True:
         try:
-            u = _logo_sample()
-            if u:
-                if _logo_ok(u):
-                    LOGO_STATE["fails"] = 0
-                elif _tcp_ok("1.1.1.1", 443) or _tcp_ok("8.8.8.8", 443):
-                    LOGO_STATE["fails"] += 1
-                    if LOGO_STATE["fails"] >= 2 and time.time() - LOGO_STATE["last_switch"] > 3600:
-                        LOGO_STATE["fails"] = 0
-                        LOGO_STATE["last_switch"] = PANNE["last_switch"] = time.time()
-                        old, new = _vpn_switch()
-                        log("logos muets par ce serveur VPN (%s) : passage sur %s, logos %s" % (
-                            old, new, "revenus" if _logo_ok(u) else "toujours muets"))
-                        continue
+            logo_prefetch()
         except Exception as e:
-            log("logos : vérification impossible", e)
-        time.sleep(1200 if not LOGO_STATE["fails"] else 120)
+            log("logos : échec", e)
+        time.sleep(6 * 3600)                       # (nouvelles chaînes : vérifié toutes les 6 h ; rien de redemandé)
 
 
 REBOOT_MARK = "/var/lib/tvlibre/dernier-redemarrage"

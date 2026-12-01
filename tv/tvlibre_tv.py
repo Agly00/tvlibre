@@ -109,6 +109,19 @@ def build_lineup(flat):
     return lineup.build(flat, g["excluded"], g["moved"], g["merged"])
 
 
+# Logos gardés une fois pour toutes sur le Pi (téléchargés par le relais, au besoin une seule fois hors VPN :
+# le serveur de logos du fournisseur bloque des serveurs NordVPN) ; l'app les lit sur la carte, sans rien redemander
+LOGO_DIR = "/var/lib/tvlibre/logos"
+
+
+def logo_local(url):
+    if not url or not url.startswith("http"):
+        return url or ""
+    import hashlib
+    p = os.path.join(LOGO_DIR, hashlib.sha1(url.encode()).hexdigest() + ".img")
+    return "file://" + p if os.path.exists(p) else url
+
+
 class WatchStore:
     def __init__(self):
         self.path = os.path.join(DATA, "watch.json")
@@ -338,7 +351,7 @@ class Catalog(QObject):
                     continue
                 # (identifiant : le premier flux Xtream, pour le guide et le replay, même si Netplus passe d'abord)
                 xid = next((x["id"] for x in st if x["id"]), "")
-                ch = {"id": xid or st[0]["url"], "url": st[0]["url"], "streams": st, "name": c["name"], "logo": c.get("logo", ""), "num": num,
+                ch = {"id": xid or st[0]["url"], "url": st[0]["url"], "streams": st, "name": c["name"], "logo": logo_local(c.get("logo", "")), "logo_src": c.get("logo", ""), "num": num,
                       "kind": "live", "group": title, "archive": max(x["archive_days"] for x in st),
                       "hue": rnd.random() if rnd else 0.6}
                 lst.append(ch)
@@ -2278,6 +2291,19 @@ def serve_remote(remote, player, port=8091):
                 if cat is not None:
                     cat.notice.emit(q["t"][:120])
                 return self.reply(200, {"ok": True})
+            if u.path == "/logos/rafraichir":
+                # logos nouvellement gardés sur la carte par le relais : la grille les prend
+                cat = getattr(remote, "catalog", None)
+                n = 0
+                for lst in (cat._channels.values() if cat else []):
+                    for c in lst:
+                        loc = logo_local(c.get("logo_src") or "")
+                        if loc != c.get("logo"):
+                            c["logo"] = loc
+                            n += 1
+                if n and cat is not None:
+                    cat.changed.emit()
+                return self.reply(200, {"ok": True, "mis_a_jour": n})
             if u.path == "/grille":
                 # grille affichée sur la télé (noms et nombre de flux, sans adresse ni identifiant), pour le tri
                 cat = getattr(remote, "catalog", None)
@@ -2285,6 +2311,7 @@ def serve_remote(remote, player, port=8091):
                 for g in (cat._groups if cat else []):
                     out.append({"groupe": g["name"], "chaines": [
                         {"num": c.get("num"), "nom": c.get("name"), "flux": len(c.get("streams") or []),
+                         "logo": c.get("logo_src") or "",
                          "netplus": any(x.get("url") and "netplus" in x.get("url", "").lower() for x in c.get("streams") or [])}
                         for c in cat._channels.get(g["id"], [])]})
                 return self.reply(200, out)
