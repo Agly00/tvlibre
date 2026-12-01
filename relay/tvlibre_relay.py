@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import http.client, urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.24.6"
+VERSION = "1.24.7"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -3418,14 +3418,14 @@ class DiagMailbox:
                     "4": [["--playback", "--osd-name", "Apple TV", "--vendor-id", "0x0010fa"], ["--to", "0", "--set-osd-name", "name=Apple TV"],
                           ["--to", "0", "--standby"]],
                 }.get(v, [])
-                if v == "6":
+                if v in ("6", "7"):
                     # identité calquée sur l'Apple TV (fabricant Apple, mêmes fonctions), nom « TV Libre » gardé,
                     # puis sa séquence exacte : source active, Standby à tous, 2 s, « alimentation : veille » à tous
                     CEC_PAUSE[0] = time.time() + 120
                     p = CEC_FOLLOWERS.pop(d, None)
                     if p and p.poll() is None:
                         p.terminate()
-                    seqs = [["--playback", "--osd-name", "TV Libre", "--vendor-id", "0x0010fa", "--rc-src-dev-root",
+                    seqs = [["--playback", "--osd-name", "Apple TV" if v == "7" else "TV Libre", "--vendor-id", "0x0010fa", "--rc-src-dev-root",
                              "--rc-src-media-top", "--feat-deck-control"],
                             ["--to", "15", "--active-source", "phys-addr=" + pa]]
                     for args in seqs:
@@ -3460,7 +3460,7 @@ class DiagMailbox:
                 time.sleep(4)
                 after = pw()
                 out.append("  télé après : %s" % after)
-                if v == "6" and after == "on":
+                if v in ("6", "7") and after == "on":
                     sh(["cec-ctl", "-d", d] + CEC_IDENT, timeout=10)                 # sans effet : identité normale
                 if v == "4":
                     sh(["cec-ctl", "-d", d] + CEC_IDENT, timeout=10)                 # retour à l'identité normale
@@ -4048,18 +4048,25 @@ def logo_prefetch():
         d = json.loads(urllib.request.urlopen("http://127.0.0.1:8091/grille", timeout=10).read())
     except Exception:
         return None
-    urls = sorted({c.get("logo") for g in d for c in g["chaines"] if (c.get("logo") or "").startswith("http")})
     os.makedirs(LOGO_DIR, exist_ok=True)
-    todo = [(u, os.path.join(LOGO_DIR, hashlib.sha1(u.encode()).hexdigest() + ".img")) for u in urls]
-    todo = [(u, p) for u, p in todo if not os.path.exists(p)]
-    if not todo:
+
+    def path(u):
+        return os.path.join(LOGO_DIR, hashlib.sha1(u.encode()).hexdigest() + ".img")
+    # une chaîne = plusieurs logos possibles (Xtream, Netplus…) : il en suffit d'un, le premier qui se télécharge
+    chans = []
+    for g in d:
+        for c in g["chaines"]:
+            cands = [u for u in (c.get("logos") or [c.get("logo")]) if (u or "").startswith("http")]
+            if cands and not any(os.path.exists(path(u)) for u in cands):
+                chans.append(cands)
+    if not chans:
         return 0
     got, failed = 0, []
-    for u, p in todo:
-        if _logo_fetch(u, p):
+    for cands in chans:
+        if any(_logo_fetch(u, path(u)) for u in cands):
             got += 1
         else:
-            failed.append((u, p))
+            failed.append((cands[0], path(cands[0])))
     direct = 0
     if failed:
         ips = set()

@@ -122,6 +122,16 @@ def logo_local(url):
     return "file://" + p if os.path.exists(p) else url
 
 
+def logo_pick(cands):
+    """Premier logo de la chaîne déjà gardé sur la carte, toutes sources confondues (Xtream, Netplus…), sinon le premier"""
+    cands = [c for c in cands if c]
+    for c in cands:
+        loc = logo_local(c)
+        if loc.startswith("file://"):
+            return loc
+    return cands[0] if cands else ""
+
+
 class WatchStore:
     def __init__(self):
         self.path = os.path.join(DATA, "watch.json")
@@ -351,7 +361,8 @@ class Catalog(QObject):
                     continue
                 # (identifiant : le premier flux Xtream, pour le guide et le replay, même si Netplus passe d'abord)
                 xid = next((x["id"] for x in st if x["id"]), "")
-                ch = {"id": xid or st[0]["url"], "url": st[0]["url"], "streams": st, "name": c["name"], "logo": logo_local(c.get("logo", "")), "logo_src": c.get("logo", ""), "num": num,
+                ch = {"id": xid or st[0]["url"], "url": st[0]["url"], "streams": st, "name": c["name"], "logo": logo_pick(c.get("logos") or [c.get("logo", "")]),
+                      "logo_src": c.get("logo", ""), "logos": [x for x in (c.get("logos") or [c.get("logo", "")]) if x], "num": num,
                       "kind": "live", "group": title, "archive": max(x["archive_days"] for x in st),
                       "hue": rnd.random() if rnd else 0.6}
                 lst.append(ch)
@@ -438,12 +449,20 @@ class Catalog(QObject):
     @Slot(str, result="QVariantMap")
     def epg(self, sid):
         """Programme en cours et suivant (chargé en fond la première fois)"""
-        if sid in self._epg or self.demo:
+        if self.demo:
             return self._epg.get(sid, {})
-        self._epg[sid] = {}
-        if not self.demo and self.xt:
+        e = self._epg.get(sid)
+        now = time.time()
+        # rechargé à la fin de l'émission en cours, et au plus tard toutes les 15 min (2/12 : le titre restait
+        # figé sur la première émission chargée) ; la progression est recalculée à chaque lecture
+        stale = e is None or (not e.get("_loading") and (now > e.get("_stop", 0) > 0 or now - e.get("_t", 0) > 900))
+        if stale and self.xt:
+            self._epg[sid] = dict(e or {}, _loading=True, _t=now)
             threading.Thread(target=self._load_epg, args=(sid,), daemon=True).start()
-        return {}
+        e = self._epg.get(sid) or {}
+        if e.get("_start") and e.get("_stop"):
+            e["progress"] = max(0.0, min(1.0, (now - e["_start"]) / max(1, e["_stop"] - e["_start"])))
+        return e
 
     def _load_epg(self, sid):
         import base64
@@ -460,11 +479,14 @@ class Catalog(QObject):
             if now.get("start_timestamp"):
                 a, b = int(now["start_timestamp"]), int(now["stop_timestamp"])
                 out.update(start=time.strftime("%H:%M", time.localtime(a)), end=time.strftime("%H:%M", time.localtime(b)),
-                           progress=max(0.0, min(1.0, (time.time() - a) / max(1, b - a))))
+                           progress=max(0.0, min(1.0, (time.time() - a) / max(1, b - a))), _start=a, _stop=b)
+            out["_t"] = time.time()
             self._epg[sid] = out
             self.epgReady.emit(sid)
         except Exception:
-            pass
+            e = self._epg.get(sid) or {}
+            e.pop("_loading", None)
+            self._epg[sid] = e
 
     @Property("QVariantList", notify=changed)
     def allChannels(self):
@@ -1509,6 +1531,7 @@ class Player(QObject):
     streamFailed = Signal()
     liveStuck = Signal(str)
     tracksChanged = Signal()
+    wakeReady = Signal()
     ended = Signal(str)
     mpvDied = Signal()
     qualityLow = Signal()
@@ -1531,6 +1554,7 @@ class Player(QObject):
         self._t_load = 0.0                      # début du chargement du flux en cours (direct)
         self._cycles = 0
         self.liveStuck.connect(self._on_stuck)
+        self.wakeReady.connect(self._finish_wake)
         if not demo:
             threading.Thread(target=self._live_watch, daemon=True).start()
             if DRM_VIDEO:
@@ -1764,6 +1788,22 @@ class Player(QObject):
 
     @Slot()
     def wakeNow(self):
+        if not getattr(self, "_asleep", False):
+            return
+        self._blank("0")
+
+        def wait_screen():
+            # télé rallumée par HDMI-CEC : attendre qu'elle propose de nouveau son mode (jusqu'à 25 s), sinon mpv
+            # échoue à ouvrir l'écran ; en fond, l'interface reste libre
+            for _ in range(50):
+                if self._hdmi_modes_ok():
+                    break
+                time.sleep(0.5)
+            self.wakeReady.emit()
+        threading.Thread(target=wait_screen, daemon=True).start()
+
+    @Slot()
+    def _finish_wake(self):
         self.wake_output()
 
     def wake_output(self):
@@ -1838,30 +1878,50 @@ class Player(QObject):
     # chaîne, sans attendre que le serveur coupe (Netplus en HLS qui boucle, serveur muet…). Fait seul, sans choix.
     START_S, FROZEN_S = 12, 8
 
-    def _hdmi_watch(self):
-        """Télé éteinte au lancement : la prise HDMI se dit « débranchée », mpv n'ouvre pas l'écran et ne réessaie
-        jamais (app sans image, 30/11 23:44). Dès que la prise repasse « branchée », mpv est relancé (la lecture
-        reprend). Avec la prise forcée « branchée » au démarrage du Pi, ce cas ne se présente plus, mais reste couvert."""
+    def _hdmi_modes_ok(self):
         import glob
-        conn = drm_output()[0] if callable(drm_output) else "HDMI-A-2"
-        paths = glob.glob("/sys/class/drm/card*-%s/status" % conn)
-        if not paths:
-            return
-        last = None
-        while True:
+        conn, mode = drm_output()
+        want = (mode or "1280x720").split("@")[0]
+        for f in glob.glob("/sys/class/drm/card*-%s/modes" % conn):
             try:
-                st = open(paths[0]).read().strip()
+                if want in open(f).read().split():
+                    return True
             except OSError:
-                st = None
-            if last is not None and st == "connected" and last != "connected" and self.mpv:
-                print("prise HDMI rebranchée (télé allumée) : mpv relancé pour ouvrir l'écran", flush=True)
-                PROBE.event("hdmi rebranché")
+                pass
+        return False
+
+    def _hdmi_watch(self):
+        """mpv sans écran → relancé dès que l'écran est utilisable. Télé éteinte, la prise (forcée « branchée »)
+        ne propose plus le mode 1280x720 de la télé : mpv échoue (« Could not find mode matching 1280x720@50 »,
+        1/12 23:08, écran du Pi resté sur le démarrage) et ne réessayait jamais. Surveillé ici : le mode
+        réapparaît (télé rallumée), ou mpv tourne sans sortie vidéo alors que le mode est là → mpv relancé."""
+        last_ok, last_restart, n = None, 0.0, 0
+        while True:
+            time.sleep(2)
+            n += 1
+            if getattr(self, "_asleep", False) or not self.mpv:
+                last_ok = None
+                continue
+            ok = self._hdmi_modes_ok()
+            restart = False
+            if ok and last_ok is False:
+                restart, why = True, "écran de nouveau disponible (télé rallumée)"
+            elif ok and n % 5 == 0 and time.time() - last_restart > 15:
+                try:
+                    vo = self.mpv.get("current-vo")
+                except Exception:
+                    vo = "?"
+                if vo is None:
+                    restart, why = True, "mpv tournait sans écran"
+            last_ok = ok
+            if restart:
+                last_restart = time.time()
+                print("affichage : %s, mpv relancé" % why, flush=True)
+                PROBE.event("mpv relancé (écran)", raison=why)
                 try:
                     self.mpv.proc.terminate()          # → relance automatique (_respawn), lecture reprise
                 except Exception:
                     pass
-            last = st
-            time.sleep(2)
 
     def _live_watch(self):
         last_val, last_move = None, time.time()
@@ -2352,7 +2412,7 @@ def serve_remote(remote, player, port=8091):
                 n = 0
                 for lst in (cat._channels.values() if cat else []):
                     for c in lst:
-                        loc = logo_local(c.get("logo_src") or "")
+                        loc = logo_pick(c.get("logos") or [c.get("logo_src") or ""])
                         if loc != c.get("logo"):
                             c["logo"] = loc
                             n += 1
@@ -2366,7 +2426,7 @@ def serve_remote(remote, player, port=8091):
                 for g in (cat._groups if cat else []):
                     out.append({"groupe": g["name"], "chaines": [
                         {"num": c.get("num"), "nom": c.get("name"), "flux": len(c.get("streams") or []),
-                         "logo": c.get("logo_src") or "",
+                         "logo": c.get("logo_src") or "", "logos": c.get("logos") or [],
                          "netplus": any(x.get("url") and "netplus" in x.get("url", "").lower() for x in c.get("streams") or [])}
                         for c in cat._channels.get(g["id"], [])]})
                 return self.reply(200, out)

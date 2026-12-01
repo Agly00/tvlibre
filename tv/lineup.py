@@ -139,10 +139,12 @@ def build(channels, excluded=(), moved=None, merged=None):
                 continue
             for i, e in enumerate(b["channels"]):
                 if matches(k, e["keys"]):
-                    slot = slots.setdefault(b["id"], {}).setdefault(i, {"name": e["name"], "logo": "", "streams": [],
+                    slot = slots.setdefault(b["id"], {}).setdefault(i, {"name": e["name"], "logo": "", "logos": [], "streams": [],
                                                                         "section": b["title"], "gid": "%s/%s" % (b["id"], e["name"])})
                     slot["streams"].append(c)
                     slot["logo"] = slot["logo"] or c.get("logo", "")
+                    if c.get("logo") and c["logo"] not in slot["logos"]:
+                        slot["logos"].append(c["logo"])        # toutes les sources : repli si un site de logos est en panne
                     placed = True
                     break
             if placed:

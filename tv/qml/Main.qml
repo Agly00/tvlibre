@@ -147,6 +147,8 @@ Window {
     function col(r) { return colIndex[r] || 0 }
     function setCol(r, c) { var o = Object.assign({}, colIndex); o[r] = c; colIndex = o }
     function epg(id) { epgTick; return catalog.epg(id) }
+    // programmes relus chaque minute (fin d'émission, progression)
+    Timer { interval: 60000; repeat: true; running: true; onTriggered: epgTick++ }
 
     // ---------------------------------------------------------------- télécommande
     Item {
