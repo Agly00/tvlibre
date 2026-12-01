@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import http.client, urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.23.3"
+VERSION = "1.23.4"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -3342,6 +3342,40 @@ class DiagMailbox:
                 return c.recv(65536).decode("utf-8", "replace")
             except OSError as e:
                 return "erreur : %s" % e
+        if a == "cec_essai":
+            # Essais d'extinction de la télé (HDMI-CEC), une variante par appel, avec l'état d'alimentation de la
+            # télé lu avant et 4 s après (sa propre réponse) : on garde celle qui l'éteint
+            v = str(arg or "1")
+            out = []
+            for d in sorted(glob.glob("/dev/cec*")):
+                st = sh(["cec-ctl", "-d", d], timeout=8) or ""
+                m = re.search(r"Physical Address\s*:\s*(\S+)", st)
+                if not m or m.group(1) in ("f.f.f.f", "15.15.15.15"):
+                    continue
+                pa = m.group(1)
+
+                def pw():
+                    r = sh(["cec-ctl", "-d", d, "--to", "0", "--give-device-power-status"], timeout=8) or ""
+                    mm = re.search(r"pwr-state:\s*(\S+)", r)
+                    return mm.group(1) if mm else "pas de réponse"
+                out.append("%s (%s) · télé avant : %s" % (d, pa, pw()))
+                seqs = {
+                    "1": [["--to", "15", "--inactive-source", "phys-addr=" + pa], ["--to", "15", "--standby"]],
+                    "2": [["--to", "0", "--user-control-pressed", "ui-cmd=power-off-function"], ["--to", "0", "--user-control-released"]],
+                    "3": [["--to", "0", "--user-control-pressed", "ui-cmd=power"], ["--to", "0", "--user-control-released"]],
+                    "4": [["--playback", "--osd-name", "Apple TV", "--vendor-id", "0x0010fa"], ["--to", "0", "--set-osd-name", "name=Apple TV"],
+                          ["--to", "0", "--standby"]],
+                }.get(v, [])
+                for args in seqs:
+                    r = sh(["cec-ctl", "-d", d] + args, timeout=10) or ""
+                    bad = [l.strip() for l in r.splitlines() if re.search(r"Nack|Not Ack|Error|Abort|Timeout|invalid", l, re.I)]
+                    out.append("  %s → %s" % (" ".join(args), "; ".join(bad)[:120] or "envoyé"))
+                    time.sleep(0.3)
+                time.sleep(4)
+                out.append("  télé après : %s" % pw())
+                if v == "4":
+                    sh(["cec-ctl", "-d", d, "--playback", "-S"], timeout=10)     # retour à l'identité normale
+            return "\n".join(out) or "aucune prise HDMI-CEC avec télé"
         if a == "hdmi_forcer":
             # prise HDMI de la télé déclarée toujours branchée (720p50), même télé éteinte : mpv ne trouve plus jamais
             # de prise « débranchée » au lancement ; réglage du démarrage du Pi, puis redémarrage (une fois)
