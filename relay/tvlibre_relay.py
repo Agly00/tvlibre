@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import http.client, urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.23.5"
+VERSION = "1.23.6"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -3366,6 +3366,15 @@ class DiagMailbox:
                     "4": [["--playback", "--osd-name", "Apple TV", "--vendor-id", "0x0010fa"], ["--to", "0", "--set-osd-name", "name=Apple TV"],
                           ["--to", "0", "--standby"]],
                 }.get(v, [])
+                if v == "5":
+                    # libcec (cec-client, celui de Kodi) : module propre aux télés LG (SIMPLINK) ; répondeur arrêté le temps
+                    p = CEC_FOLLOWERS.pop(d, None)
+                    if p and p.poll() is None:
+                        p.terminate()
+                    r = subprocess.run(["cec-client", "-s", "-d", "1", "-t", "p", "-o", "TV Libre", d],
+                                       input="standby 0\n", capture_output=True, text=True, timeout=40)
+                    lines = [l for l in (r.stdout + r.stderr).splitlines() if re.search(r"standby|LG|SL|vendor|ERROR|>>|<<", l)]
+                    out.append("  cec-client → " + " / ".join(x.strip()[:90] for x in lines[-6:]))
                 for args in seqs:
                     r = sh(["cec-ctl", "-d", d] + args, timeout=10) or ""
                     bad = [l.strip() for l in r.splitlines() if re.search(r"Nack|Not Ack|Error|Abort|Timeout|invalid", l, re.I)]
@@ -4309,10 +4318,12 @@ class Handler(BaseHTTPRequestHandler):
                 if act == "reboot":
                     force_reboot("demandé depuis le téléphone")
                     return self.js({"ok": True, "redemarrage": True})
-                # Allumer/Veille appuyés 5 fois en 15 s : redémarrage complet (sortie de secours sans nouveau bouton)
+                # Allumer appuyé 5 fois en 15 s : redémarrage complet (sortie de secours sans nouveau bouton).
+                # (Veille n'en fait plus partie : des essais de veille répétés ont redémarré le Pi le 1/12)
                 now = time.time()
-                POWER_PRESSES[:] = [t for t in POWER_PRESSES if now - t < 15] + [now]
-                if len(POWER_PRESSES) >= 5:
+                if act == "on":
+                    POWER_PRESSES[:] = [t for t in POWER_PRESSES if now - t < 15] + [now]
+                if act == "on" and len(POWER_PRESSES) >= 5:
                     POWER_PRESSES.clear()
                     force_reboot("Allumer/Veille ×5 au téléphone")
                     return self.js({"ok": True, "redemarrage": True})

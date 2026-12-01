@@ -46,6 +46,12 @@ Window {
     property string noticeText: ""
     function openMovie(it) { detailItem = it; detailInfo = ({}); detailBtn = 0; area = "detail"; catalog.requestInfo(it.id) }
     property var openSeries: null
+    // Images (logos, affiches) qui n'ont pas pu se charger (VPN encore en connexion au démarrage…) : redemandées
+    // toutes les 30 s ; le suffixe « #rN » change l'adresse vue par le cache sans changer la requête
+    property int imgEpoch: 0
+    property bool imgFailed: false
+    function imgUrl(u) { return u ? (imgEpoch ? u + "#r" + imgEpoch : u) : "" }
+    Timer { interval: 30000; repeat: true; running: true; onTriggered: if (imgFailed) { imgFailed = false; imgEpoch++ } }
     // Catégorie entière (« Tout (N) ») : ouverte depuis le nom de la rangée
     property var allList: []
     property string allTitle: ""
@@ -466,7 +472,7 @@ Window {
                                 scale: sel ? 1.05 : 1
                                 Behavior on scale { NumberAnimation { duration: 120 } }
                                 Image {
-                                    anchors.fill: parent; anchors.margins: 26; source: modelData.logo || ""
+                                    anchors.fill: parent; anchors.margins: 26; onStatusChanged: if (status === Image.Error) imgFailed = true; source: imgUrl(modelData.logo || "")
                                     fillMode: Image.PreserveAspectFit; asynchronous: true; visible: !!modelData.logo
                                 }
                                 Text {
@@ -543,7 +549,7 @@ Window {
                                     border.width: sel ? 5 : 0; border.color: "white"
                                     scale: sel ? 1.06 : 1
                                     Behavior on scale { NumberAnimation { duration: 120 } }
-                                    Image { anchors.fill: parent; source: modelData.poster || ""; fillMode: Image.PreserveAspectCrop; asynchronous: true }
+                                    Image { anchors.fill: parent; onStatusChanged: if (status === Image.Error) imgFailed = true; source: imgUrl(modelData.poster || ""); fillMode: Image.PreserveAspectCrop; asynchronous: true }
                                     Text {
                                         visible: !modelData.poster; anchors.fill: parent; anchors.margins: 18
                                         text: modelData.name; color: "white"; wrapMode: Text.WordWrap
@@ -586,7 +592,7 @@ Window {
                                 color: Qt.hsla(modelData.hue || 0.55, 0.4, 0.3, 1)
                                 border.width: sel ? 5 : 0; border.color: "white"
                                 scale: sel ? 1.06 : 1
-                                Image { anchors.fill: parent; source: modelData.poster || ""; fillMode: Image.PreserveAspectCrop
+                                Image { anchors.fill: parent; onStatusChanged: if (status === Image.Error) imgFailed = true; source: imgUrl(modelData.poster || ""); fillMode: Image.PreserveAspectCrop
                                         asynchronous: true; sourceSize.width: 240 }
                                 Text {
                                     visible: !modelData.poster; anchors.fill: parent; anchors.margins: 12
@@ -699,7 +705,7 @@ Window {
                     x: 20; y: 10; width: 300; height: 450; radius: 16; clip: true
                     color: Qt.hsla(openSeries ? (openSeries.hue || 0.6) : 0.6, 0.35, 0.28, 1)
                     Image { anchors.fill: parent; fillMode: Image.PreserveAspectCrop; asynchronous: true
-                            source: seriesInfo.poster || (openSeries ? openSeries.poster || "" : "") }
+                            onStatusChanged: if (status === Image.Error) imgFailed = true; source: imgUrl(seriesInfo.poster || (openSeries ? openSeries.poster || "" : "")) }
                 }
                 Column {
                     x: 350; y: 10; width: parent.width - 370; spacing: 12
@@ -752,7 +758,7 @@ Window {
             Rectangle {
                 x: 30; y: 30; width: 260; height: 160; radius: 18
                 color: liveBanner.ch.logo ? "#26262c" : Qt.hsla(liveBanner.ch.hue || 0.6, 0.35, 0.28, 1)
-                Image { anchors.fill: parent; anchors.margins: 22; source: liveBanner.ch.logo || ""; fillMode: Image.PreserveAspectFit }
+                Image { anchors.fill: parent; anchors.margins: 22; onStatusChanged: if (status === Image.Error) imgFailed = true; source: imgUrl(liveBanner.ch.logo || ""); fillMode: Image.PreserveAspectFit }
                 Text { visible: !liveBanner.ch.logo; anchors.centerIn: parent; text: liveBanner.ch.name || ""; color: "white"; font.pixelSize: 30; font.weight: Font.Bold }
             }
             Column {
