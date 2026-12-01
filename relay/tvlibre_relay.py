@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import http.client, urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.23.4"
+VERSION = "1.23.5"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -2748,7 +2748,7 @@ Environment=HOME=/root
 RuntimeDirectory=tvlibre-tv
 RuntimeDirectoryMode=0700
 # La télécommande de la télé (HDMI-CEC) : le Raspberry se déclare lecteur, la télé lui transmet les touches
-ExecStartPre=-/bin/sh -c 'for d in /dev/cec*; do /usr/bin/cec-ctl -d "$d" --playback -S >/dev/null; done'
+ExecStartPre=-/bin/sh -c 'for d in /dev/cec*; do /usr/bin/cec-ctl -d "$d" --playback --osd-name "TV Libre" --vendor-id 0x001582 -S >/dev/null; done'
 # run.sh : gestionnaire d'écran (cage) + mpv à part ; ancien affichage direct si /etc/tvlibre/affichage contient eglfs
 ExecStart=/bin/sh /opt/tvlibre-tv/run.sh
 Restart=always
@@ -3374,7 +3374,7 @@ class DiagMailbox:
                 time.sleep(4)
                 out.append("  télé après : %s" % pw())
                 if v == "4":
-                    sh(["cec-ctl", "-d", d, "--playback", "-S"], timeout=10)     # retour à l'identité normale
+                    sh(["cec-ctl", "-d", d] + CEC_IDENT, timeout=10)                 # retour à l'identité normale
             return "\n".join(out) or "aucune prise HDMI-CEC avec télé"
         if a == "hdmi_forcer":
             # prise HDMI de la télé déclarée toujours branchée (720p50), même télé éteinte : mpv ne trouve plus jamais
@@ -3856,6 +3856,39 @@ def diagnose_outage(source=""):
         return res
     finally:
         PANNE["lock"].release()
+
+
+# ---------------------------------------------------------------- identité HDMI-CEC (SIMPLINK)
+# Les LG n'obéissent à la veille que des appareils inscrits dans SIMPLINK, c'est-à-dire qui répondent à leurs
+# questions (nom, fabricant, état d'alimentation…), comme l'Apple TV. Le Pi prend une identité complète (« TV Libre »,
+# fabricant Pulse-Eight, celui de libcec / Kodi) et un répondeur (cec-follower) tourne en continu sur chaque prise.
+CEC_IDENT = ["--playback", "--osd-name", "TV Libre", "--vendor-id", "0x001582"]
+CEC_FOLLOWERS = {}
+
+
+def cec_identity_loop():
+    time.sleep(20)
+    warned = False
+    while True:
+        for d in sorted(glob.glob("/dev/cec*")):
+            try:
+                st = sh(["cec-ctl", "-d", d], timeout=8) or ""
+                if "TV Libre" not in st:
+                    sh(["cec-ctl", "-d", d] + CEC_IDENT, timeout=10)
+                    log("HDMI-CEC : identité « TV Libre » prise sur", d)
+                p = CEC_FOLLOWERS.get(d)
+                if p is None or p.poll() is not None:
+                    if not shutil.which("cec-follower"):
+                        if not warned:
+                            log("HDMI-CEC : cec-follower absent (paquet v4l-utils)")
+                            warned = True
+                        continue
+                    CEC_FOLLOWERS[d] = subprocess.Popen(["cec-follower", "-d", d], stdout=subprocess.DEVNULL,
+                                                        stderr=subprocess.DEVNULL)
+                    log("HDMI-CEC : répondeur lancé sur", d)
+            except Exception as e:
+                log("HDMI-CEC : identité", d, e)
+        time.sleep(60)
 
 
 REBOOT_MARK = "/var/lib/tvlibre/dernier-redemarrage"
@@ -4795,6 +4828,7 @@ def main():
     threading.Thread(target=tv_watchdog, daemon=True).start()
     threading.Thread(target=remote_guard, daemon=True).start()
     threading.Thread(target=dns_pin_loop, daemon=True).start()
+    threading.Thread(target=cec_identity_loop, daemon=True).start()
     threading.Thread(target=direct_bypass_loop, daemon=True).start()
     # Journaux gardés d'un démarrage à l'autre : après un plantage du Pi, on voit ce qui l'a précédé
     if not os.path.isdir("/var/log/journal"):

@@ -2163,7 +2163,7 @@ class Remote(QObject):
             # enregistré » et la télé ignore une mise en veille venant d'un appareil non enregistré)
             la = re.search(r"Logical Address(?:es)?\s*:\s*(.*)", pa)
             if not la or "Not Configured" in pa or "15" in (la.group(1) if la else ""):
-                _sh(["cec-ctl", "-d", d, "--playback", "-S"], timeout=10)
+                _sh(["cec-ctl", "-d", d, "--playback", "--osd-name", "TV Libre", "--vendor-id", "0x001582"], timeout=10)
             # Mise en veille seule, comme jusqu'au 29/11 13:38 (version qui éteignait la télé) : l'annonce « source
             # active » envoyée juste avant réveillait la LG et annulait la veille
             out.append(_sh(["cec-ctl", "-d", d, "--to", "0", "--standby"], timeout=8))
