@@ -2351,6 +2351,14 @@ def serve_remote(remote, player, port=8091):
                                         "mise_a_jour_prete": remote._disk_version() not in ("", remote.version),
                                         "reserve_film": _proxy_snapshot()})
             if u.path == "/power":
+                # « Allumer » reçu moins de 10 s après « Veille » : ignoré (1/12 : un réveil arrivait 2 à 4 s après
+                # chaque veille et l'annulait avant la coupure du signal), noté dans la sonde avec son origine
+                if q.get("on") == "1" and remote.standby and time.time() - getattr(remote, "_t_sleep", 0) < 10:
+                    PROBE.write("réveil ignoré", apres_s=round(time.time() - remote._t_sleep, 1),
+                                origine=q.get("from", self.client_address[0]))
+                    return self.reply(200, {"ok": True, "standby": True, "ignore": True})
+                if q.get("on") == "0":
+                    remote._t_sleep = time.time()
                 remote.set_standby(q.get("on") == "0")
                 return self.reply(200, {"ok": True, "standby": remote.standby})
             if u.path == "/reload":

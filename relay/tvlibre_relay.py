@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import http.client, urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.23.9"
+VERSION = "1.24.0"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -3970,7 +3970,7 @@ LOGO_DIR = "/var/lib/tvlibre/logos"
 
 
 def _logo_fetch(u, path):
-    r = subprocess.run(["curl", "-sfL", "--max-time", "12", "-A", "Mozilla/5.0", "-o", path + ".part", u],
+    r = subprocess.run(["curl", "-sfL", "--connect-timeout", "4", "--max-time", "8", "-A", "Mozilla/5.0", "-o", path + ".part", u],
                        capture_output=True, timeout=20)
     if r.returncode == 0 and os.path.exists(path + ".part") and os.path.getsize(path + ".part") > 0:
         os.replace(path + ".part", path)
@@ -4488,6 +4488,8 @@ class Handler(BaseHTTPRequestHandler):
                         subprocess.run(["systemctl", "restart", "tvlibre-tv.service"], capture_output=True, timeout=60)
                         log("télécommande : app figée, relancée%s" % (" en veille" if act == "off" else ""))
                         return self.js({"ok": True, "relancee": True})
+                log("télécommande : %s depuis %s (%s)" % ({"on": "Allumer", "off": "Veille"}.get(act, act), self.client_address[0],
+                                                          (self.headers.get("User-Agent") or "?")[:50]))
                 if act == "on":
                     if sh(["systemctl", "is-active", "tvlibre-tv.service"]) != "active":
                         subprocess.run(["systemctl", "start", "tvlibre-tv.service"], capture_output=True, timeout=60)
@@ -4505,7 +4507,9 @@ class Handler(BaseHTTPRequestHandler):
                 if act in ("on", "off"):
                     for _ in range(20):
                         try:
-                            r = urllib.request.urlopen("http://127.0.0.1:8091/power?on=%d" % (act == "on"), timeout=3).read()
+                            r = urllib.request.urlopen("http://127.0.0.1:8091/power?on=%d&from=%s" % (
+                                act == "on", urllib.parse.quote(self.client_address[0] + " " + (self.headers.get("User-Agent") or "")[:60])),
+                                timeout=3).read()
                             return self.send(200, r, "application/json")
                         except Exception:
                             time.sleep(1)
