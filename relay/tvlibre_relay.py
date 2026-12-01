@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import http.client, urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.24.4"
+VERSION = "1.24.5"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -3418,6 +3418,31 @@ class DiagMailbox:
                     "4": [["--playback", "--osd-name", "Apple TV", "--vendor-id", "0x0010fa"], ["--to", "0", "--set-osd-name", "name=Apple TV"],
                           ["--to", "0", "--standby"]],
                 }.get(v, [])
+                if v == "6":
+                    # identité calquée sur l'Apple TV (fabricant Apple, mêmes fonctions), nom « TV Libre » gardé,
+                    # puis sa séquence exacte : source active, Standby à tous, 2 s, « alimentation : veille » à tous
+                    CEC_PAUSE[0] = time.time() + 120
+                    p = CEC_FOLLOWERS.pop(d, None)
+                    if p and p.poll() is None:
+                        p.terminate()
+                    seqs = [["--playback", "--osd-name", "TV Libre", "--vendor-id", "0x0010fa", "--rc-src-has-dev-root-menu",
+                             "--rc-src-has-media-top-menu", "--feat-deck-ctrl"],
+                            ["--to", "15", "--active-source", "phys-addr=" + pa]]
+                    for args in seqs:
+                        r = sh(["cec-ctl", "-d", d] + args, timeout=10) or ""
+                        bad = [l.strip() for l in r.splitlines() if re.search(r"Nack|Not Ack|Error|Abort|Timeout|invalid|unrecognized", l, re.I)]
+                        out.append("  %s → %s" % (" ".join(args), "; ".join(bad)[:120] or "ok"))
+                    vid = re.search(r"Vendor ID\s*:\s*(\S+)", sh(["cec-ctl", "-d", d], timeout=8) or "")
+                    out.append("  fabricant annoncé : %s" % (vid.group(1) if vid else "?"))
+                    time.sleep(3)
+                    seqs = [["--to", "15", "--standby"], None, ["--to", "15", "--report-power-status", "pwr-state=standby"]]
+                    for args in seqs:
+                        if args is None:
+                            time.sleep(2)
+                            continue
+                        r = sh(["cec-ctl", "-d", d] + args, timeout=10) or ""
+                        out.append("  %s → %s" % (" ".join(args), "envoyé"))
+                    seqs = []
                 if v == "5":
                     # libcec (cec-client, celui de Kodi) : module propre aux télés LG (SIMPLINK) ; répondeur arrêté le temps
                     p = CEC_FOLLOWERS.pop(d, None)
@@ -3433,7 +3458,10 @@ class DiagMailbox:
                     out.append("  %s → %s" % (" ".join(args), "; ".join(bad)[:120] or "envoyé"))
                     time.sleep(0.3)
                 time.sleep(4)
-                out.append("  télé après : %s" % pw())
+                after = pw()
+                out.append("  télé après : %s" % after)
+                if v == "6" and after == "on":
+                    sh(["cec-ctl", "-d", d] + CEC_IDENT, timeout=10)                 # sans effet : identité normale
                 if v == "4":
                     sh(["cec-ctl", "-d", d] + CEC_IDENT, timeout=10)                 # retour à l'identité normale
             return "\n".join(out) or "aucune prise HDMI-CEC avec télé"
