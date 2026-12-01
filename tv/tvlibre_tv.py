@@ -2148,8 +2148,7 @@ class Remote(QObject):
 
     @staticmethod
     def _cec_off():
-        """Éteindre la télé : les LG n'obéissent qu'à la source active. Le Pi se déclare source active (comme
-        l'Apple TV), puis demande la veille à la télé et en diffusion générale ; réponses notées par la sonde."""
+        """Éteindre la télé : mise en veille demandée à la télé (HDMI-CEC) ; réponse notée par la sonde."""
         import glob
         for d in sorted(glob.glob("/dev/cec*")):
             # (adresse physique lue dans l'état de l'adaptateur ; « --phys-addr » sert à la CHANGER : rien n'était
@@ -2165,10 +2164,9 @@ class Remote(QObject):
             la = re.search(r"Logical Address(?:es)?\s*:\s*(.*)", pa)
             if not la or "Not Configured" in pa or "15" in (la.group(1) if la else ""):
                 _sh(["cec-ctl", "-d", d, "--playback", "-S"], timeout=10)
-            out.append(_sh(["cec-ctl", "-d", d, "--active-source", "phys-addr=" + m.group(1)], timeout=8))
-            time.sleep(0.3)
+            # Mise en veille seule, comme jusqu'au 29/11 13:38 (version qui éteignait la télé) : l'annonce « source
+            # active » envoyée juste avant réveillait la LG et annulait la veille
             out.append(_sh(["cec-ctl", "-d", d, "--to", "0", "--standby"], timeout=8))
-            out.append(_sh(["cec-ctl", "-d", d, "--to", "15", "--standby"], timeout=8))
             PROBE.write("veille télé (HDMI-CEC)", prise=d, adresse=m.group(1),
                         logique=(la.group(1).strip()[:40] if la else "?"),
                         retour=" | ".join(" / ".join(l.strip() for l in (o or "").splitlines()
