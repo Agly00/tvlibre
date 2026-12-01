@@ -3356,8 +3356,8 @@ class DiagMailbox:
                 out += ["  " + l.strip() for l in keep[:40]]
                 topo = sh(["cec-ctl", "-d", d, "-S"], timeout=60) or ""
                 out.append("== inventaire du réseau (%s)" % d)
-                out += ["  " + l.rstrip() for l in topo.splitlines()
-                        if l.strip() and not re.search(r"^\s*(CEC_|Driver Info|Driver|Adapter|Capabilities|Available|Connector|Physical|Logical|Osd|Vendor ID  |\t)", l)][-80:]
+                i = topo.find("System Information")
+                out += ["  " + l.rstrip() for l in (topo[i:] if i >= 0 else topo).splitlines() if l.strip()][:120]
             return "\n".join(out)
         if a == "cec_captures":
             fs = sorted(glob.glob(os.path.join(CEC_CAP_DIR, "veille-*.txt")))
