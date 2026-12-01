@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import http.client, urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.24.3"
+VERSION = "1.24.4"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -3342,6 +3342,23 @@ class DiagMailbox:
                 return c.recv(65536).decode("utf-8", "replace")
             except OSError as e:
                 return "erreur : %s" % e
+        if a == "cec_bilan":
+            # Bilan HDMI-CEC en lecture seule : identité de l'adaptateur du Pi, puis inventaire du réseau
+            # (chaque appareil interrogé : type, fabricant, version du protocole, nom, alimentation)
+            out = ["écoute en cours : " + CEC_LISTEN_MODE[0]]
+            for d in sorted(glob.glob("/dev/cec*")):
+                st = sh(["cec-ctl", "-d", d], timeout=10) or ""
+                if re.search(r"Physical Address\s*:\s*f\.f\.f\.f", st):
+                    continue
+                keep = [l.rstrip() for l in st.splitlines()
+                        if re.search(r"Driver|Adapter|Capabilities|Monitor|Physical|Logical|CEC Version|Vendor|OSD|Device Type|Primary|All Device|RC TV|Features|Address Mask", l)]
+                out.append("== adaptateur %s" % d)
+                out += ["  " + l.strip() for l in keep[:40]]
+                topo = sh(["cec-ctl", "-d", d, "-S"], timeout=60) or ""
+                out.append("== inventaire du réseau (%s)" % d)
+                out += ["  " + l.rstrip() for l in topo.splitlines()
+                        if l.strip() and not re.search(r"^\s*(CEC_|Driver Info|Driver|Adapter|Capabilities|Available|Connector|Physical|Logical|Osd|Vendor ID  |\t)", l)][-80:]
+            return "\n".join(out)
         if a == "cec_captures":
             fs = sorted(glob.glob(os.path.join(CEC_CAP_DIR, "veille-*.txt")))
             if not fs:
@@ -4058,6 +4075,7 @@ def logo_watch_loop():
 # Écoute seule, rien n'est envoyé : quand un autre appareil (l'Apple TV) met la télé en veille, les messages des
 # 10 s autour sont gardés (/var/lib/tvlibre/cec), pour reproduire sa séquence exacte dans Veille.
 CEC_CAP_DIR = "/var/lib/tvlibre/cec"
+CEC_LISTEN_MODE = ["?"]
 
 
 def cec_listen_loop():
@@ -4075,6 +4093,8 @@ def cec_listen_loop():
             time.sleep(2)
             if p.poll() is None:
                 break
+        CEC_LISTEN_MODE[0] = "tout le réseau (-M)" if flag == "-M" else "messages du Pi et diffusés seulement (-m)"
+        log("HDMI-CEC : écoute", CEC_LISTEN_MODE[0], "sur", d)
         ring, pending = collections.deque(maxlen=400), None
         try:
             for line in p.stdout:
