@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import http.client, urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.24.0"
+VERSION = "1.24.1"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -3342,6 +3342,11 @@ class DiagMailbox:
                 return c.recv(65536).decode("utf-8", "replace")
             except OSError as e:
                 return "erreur : %s" % e
+        if a == "cec_captures":
+            fs = sorted(glob.glob(os.path.join(CEC_CAP_DIR, "veille-*.txt")))
+            if not fs:
+                return "aucune mise en veille captée pour l'instant"
+            return "%d capture(s) ; la dernière :\n%s" % (len(fs), open(fs[-1]).read()[-6000:])
         if a == "vpn_changer":
             old, new = _vpn_switch()
             PANNE["last_switch"] = time.time()
@@ -3823,6 +3828,10 @@ def _vpn_switch():
     sh(["nordvpn", "connect", vpn_country()], timeout=90)
     new = _vpn_host()
     m = re.match(r"([a-z]+)(\d+)\.", old)
+    # (1/12 : « connect switzerland » a donné fr-ch2, serveur relais via la France, 113 ms et refusé par le
+    #  fournisseur : on veut un serveur du pays même, « ch123 »)
+    if new and not re.match(r"[a-z]{2}\d+\.", new) and m:
+        new = old
     if new == old and m:
         for d in (1, -1, 2, -2, 3, -3):
             sh(["nordvpn", "connect", "%s%d" % (m.group(1), int(m.group(2)) + d)], timeout=60)
@@ -4040,6 +4049,52 @@ def logo_watch_loop():
         except Exception as e:
             log("logos : échec", e)
         time.sleep(6 * 3600)                       # (nouvelles chaînes : vérifié toutes les 6 h ; rien de redemandé)
+
+
+# ---------------------------------------------------------------- écoute HDMI-CEC (séquence de veille de l'Apple TV)
+# Écoute seule, rien n'est envoyé : quand un autre appareil (l'Apple TV) met la télé en veille, les messages des
+# 10 s autour sont gardés (/var/lib/tvlibre/cec), pour reproduire sa séquence exacte dans Veille.
+CEC_CAP_DIR = "/var/lib/tvlibre/cec"
+
+
+def cec_listen_loop():
+    time.sleep(30)
+    while True:
+        devs = [d for d in sorted(glob.glob("/dev/cec*"))
+                if re.search(r"Physical Address\s*:\s*(?!f\.f\.f\.f)\S+", sh(["cec-ctl", "-d", d], timeout=8) or "")]
+        if not devs:
+            time.sleep(60)
+            continue
+        d = devs[0]
+        p = None
+        for flag in ("-M", "-m"):                       # tout le réseau si l'adaptateur le permet, sinon le nôtre
+            p = subprocess.Popen(["cec-ctl", "-d", d, flag], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+            time.sleep(2)
+            if p.poll() is None:
+                break
+        ring, pending = collections.deque(maxlen=400), None
+        try:
+            for line in p.stdout:
+                now = time.time()
+                ring.append((now, line.rstrip()))
+                own = "TV Libre" in line or "(4 to" in line
+                if pending is None and not own and re.search(r"STANDBY|INACTIVE_SOURCE|Standby|Inactive Source", line):
+                    pending = now
+                if pending and now - pending > 10:
+                    os.makedirs(CEC_CAP_DIR, exist_ok=True)
+                    f = os.path.join(CEC_CAP_DIR, time.strftime("veille-%Y%m%d-%H%M%S.txt"))
+                    with open(f, "w") as fh:
+                        fh.write("\n".join("%s %s" % (time.strftime("%H:%M:%S", time.localtime(t)), l)
+                                            for t, l in ring if t > pending - 10))
+                    log("HDMI-CEC : mise en veille par un autre appareil captée →", f)
+                    pending = None
+        except Exception as e:
+            log("HDMI-CEC : écoute interrompue", e)
+        try:
+            p.kill()
+        except Exception:
+            pass
+        time.sleep(10)
 
 
 REBOOT_MARK = "/var/lib/tvlibre/dernier-redemarrage"
@@ -4987,6 +5042,7 @@ def main():
     threading.Thread(target=dns_pin_loop, daemon=True).start()
     threading.Thread(target=cec_identity_loop, daemon=True).start()
     threading.Thread(target=logo_watch_loop, daemon=True).start()
+    threading.Thread(target=cec_listen_loop, daemon=True).start()
     threading.Thread(target=direct_bypass_loop, daemon=True).start()
     # Journaux gardés d'un démarrage à l'autre : après un plantage du Pi, on voit ce qui l'a précédé
     if not os.path.isdir("/var/log/journal"):
