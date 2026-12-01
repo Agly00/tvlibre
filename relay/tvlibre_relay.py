@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import http.client, urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.23.7"
+VERSION = "1.23.8"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -3342,6 +3342,11 @@ class DiagMailbox:
                 return c.recv(65536).decode("utf-8", "replace")
             except OSError as e:
                 return "erreur : %s" % e
+        if a == "vpn_changer":
+            old, new = _vpn_switch()
+            PANNE["last_switch"] = time.time()
+            u = _logo_sample()
+            return "serveur VPN %s → %s ; logos du fournisseur : %s" % (old, new, ("OK" if _logo_ok(u) else "toujours muets") if u else "?")
         if a == "logos":
             # logos des chaînes (Xtream) : quelques-uns téléchargés depuis le Pi, réponse exacte de chaque site
             try:
@@ -3921,6 +3926,64 @@ def cec_identity_loop():
             except Exception as e:
                 log("HDMI-CEC : identité", d, e)
         time.sleep(60)
+
+
+# ---------------------------------------------------------------- logos : serveur du fournisseur joignable ?
+# Certains serveurs NordVPN sont refusés par le serveur de logos du fournisseur (1/12 : Zurich #519, 3 498 logos
+# muets). Vérifié toutes les 20 min et au démarrage : logo muet 2 fois de suite alors que le tunnel répond →
+# autre serveur NordVPN (au plus 1 fois par heure pour cette raison), noté au journal.
+LOGO_STATE = {"url": "", "t_list": 0.0, "fails": 0, "last_switch": 0.0}
+
+
+def _logo_sample():
+    if LOGO_STATE["url"] and time.time() - LOGO_STATE["t_list"] < 86400:
+        return LOGO_STATE["url"]
+    try:
+        cfg = json.load(open("/etc/tvlibre/tv.json"))
+        q = urllib.parse.urlencode({"username": cfg["username"], "password": cfg["password"], "action": "get_live_streams"})
+        req = urllib.request.Request(cfg["server"].rstrip("/") + "/player_api.php?" + q, headers={"User-Agent": "VLC/3.0.21 LibVLC/3.0.21"})
+        sts = json.loads(urllib.request.urlopen(req, timeout=40).read())
+    except Exception:
+        return ""
+    hosts = {}
+    for st in sts:
+        u = st.get("stream_icon") or ""
+        h = urllib.parse.urlparse(u).hostname
+        if h:
+            hosts.setdefault(h, []).append(u)
+    if not hosts:
+        return ""
+    LOGO_STATE["url"] = max(hosts.values(), key=len)[0]          # site qui porte le plus de logos
+    LOGO_STATE["t_list"] = time.time()
+    return LOGO_STATE["url"]
+
+
+def _logo_ok(u):
+    r = subprocess.run(["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "10", u],
+                       capture_output=True, text=True, timeout=15)
+    return r.stdout.strip() not in ("", "000")
+
+
+def logo_watch_loop():
+    time.sleep(90)
+    while True:
+        try:
+            u = _logo_sample()
+            if u:
+                if _logo_ok(u):
+                    LOGO_STATE["fails"] = 0
+                elif _tcp_ok("1.1.1.1", 443) or _tcp_ok("8.8.8.8", 443):
+                    LOGO_STATE["fails"] += 1
+                    if LOGO_STATE["fails"] >= 2 and time.time() - LOGO_STATE["last_switch"] > 3600:
+                        LOGO_STATE["fails"] = 0
+                        LOGO_STATE["last_switch"] = PANNE["last_switch"] = time.time()
+                        old, new = _vpn_switch()
+                        log("logos muets par ce serveur VPN (%s) : passage sur %s, logos %s" % (
+                            old, new, "revenus" if _logo_ok(u) else "toujours muets"))
+                        continue
+        except Exception as e:
+            log("logos : vérification impossible", e)
+        time.sleep(1200 if not LOGO_STATE["fails"] else 120)
 
 
 REBOOT_MARK = "/var/lib/tvlibre/dernier-redemarrage"
@@ -4863,6 +4926,7 @@ def main():
     threading.Thread(target=remote_guard, daemon=True).start()
     threading.Thread(target=dns_pin_loop, daemon=True).start()
     threading.Thread(target=cec_identity_loop, daemon=True).start()
+    threading.Thread(target=logo_watch_loop, daemon=True).start()
     threading.Thread(target=direct_bypass_loop, daemon=True).start()
     # Journaux gardés d'un démarrage à l'autre : après un plantage du Pi, on voit ce qui l'a précédé
     if not os.path.isdir("/var/log/journal"):
