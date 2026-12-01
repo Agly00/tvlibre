@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import http.client, urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.24.5"
+VERSION = "1.24.6"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -3425,8 +3425,8 @@ class DiagMailbox:
                     p = CEC_FOLLOWERS.pop(d, None)
                     if p and p.poll() is None:
                         p.terminate()
-                    seqs = [["--playback", "--osd-name", "TV Libre", "--vendor-id", "0x0010fa", "--rc-src-has-dev-root-menu",
-                             "--rc-src-has-media-top-menu", "--feat-deck-ctrl"],
+                    seqs = [["--playback", "--osd-name", "TV Libre", "--vendor-id", "0x0010fa", "--rc-src-dev-root",
+                             "--rc-src-media-top", "--feat-deck-control"],
                             ["--to", "15", "--active-source", "phys-addr=" + pa]]
                     for args in seqs:
                         r = sh(["cec-ctl", "-d", d] + args, timeout=10) or ""
