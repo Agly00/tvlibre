@@ -58,12 +58,25 @@ Window {
     }
     function openItem(it) {
         if (!it) return
-        if (it.kind === "series") { openSeries = it; seriesEpisodes = catalog.episodes(it.id); epIndex = 0; area = "episodes" }
+        if (it.kind === "series") { openSeriesSheet(it) }
         else if (it.kind === "live") { player.play(it); mode = "live"; showBanner() }
         else if (it.kind === "movie") openMovie(it)
         else { player.play(it); mode = "vod"; showBanner() }
     }
     property var seriesEpisodes: []
+    property var seriesInfo: ({})
+    property var seriesResumeEp: ({})
+    // Fiche série (comme le téléphone) : affiche, synopsis, épisode à reprendre, épisodes avec leur résumé
+    function openSeriesSheet(it) {
+        openSeries = it
+        seriesEpisodes = catalog.episodes(it.id)
+        seriesInfo = catalog.seriesMeta(it.id)
+        seriesResumeEp = catalog.seriesResume(it.id)
+        epIndex = 0
+        if (seriesResumeEp.id)
+            for (var i = 0; i < seriesEpisodes.length; i++) if (seriesEpisodes[i].id === seriesResumeEp.id) { epIndex = i; break }
+        area = "episodes"
+    }
     property int epIndex: 0
     property int epgTick: 0
 
@@ -508,7 +521,7 @@ Window {
                             color: tsel ? "white" : "transparent"
                             Text {
                                 id: titleTxt; x: 14; y: 5
-                                text: modelData.title + ((modelData.total || 0) > (modelData.items || []).length
+                                text: modelData.title + ((modelData.total || 0) > 7
                                       ? "   ·  Tout (" + modelData.total + ")  ›" : "")
                                 color: parent.tsel ? "black" : fg; font.pixelSize: 30; font.weight: Font.DemiBold
                             }
@@ -674,23 +687,52 @@ Window {
                 }
             }
 
-            // -------- Épisodes d'une série
+            // -------- Fiche série : affiche, synopsis, reprise, épisodes (comme le téléphone)
             Rectangle {
+                id: seriesSheet
                 visible: area === "episodes" && openSeries !== null
-                anchors.right: parent.right; width: 760; height: parent.height
-                color: "#141418"
-                Text { x: 50; y: 50; width: 660; elide: Text.ElideRight; text: openSeries ? openSeries.name : ""; color: fg; font.pixelSize: 38; font.weight: Font.Bold }
+                anchors.fill: parent
+                color: "#0e0e11"
+                property var ep: seriesEpisodes[epIndex] || ({})
+                Rectangle {
+                    id: sPoster
+                    x: 20; y: 10; width: 300; height: 450; radius: 16; clip: true
+                    color: Qt.hsla(openSeries ? (openSeries.hue || 0.6) : 0.6, 0.35, 0.28, 1)
+                    Image { anchors.fill: parent; fillMode: Image.PreserveAspectCrop; asynchronous: true
+                            source: seriesInfo.poster || (openSeries ? openSeries.poster || "" : "") }
+                }
+                Column {
+                    x: 350; y: 10; width: parent.width - 370; spacing: 12
+                    Text { width: parent.width; elide: Text.ElideRight; text: seriesInfo.name || (openSeries ? openSeries.name : "")
+                           color: fg; font.pixelSize: 44; font.weight: Font.Bold }
+                    Text { text: [seriesInfo.year, seriesInfo.genre, seriesInfo.rating ? "★ " + seriesInfo.rating : ""].filter(function(x){ return x }).join("   ·   ")
+                           color: dim; font.pixelSize: 24 }
+                    Text { width: parent.width; text: seriesInfo.plot || "Pas de résumé."; color: fg; font.pixelSize: 24
+                           wrapMode: Text.WordWrap; maximumLineCount: 6; elide: Text.ElideRight; lineHeight: 1.15 }
+                    Text { visible: !!seriesResumeEp.id; color: accent; font.pixelSize: 24; font.weight: Font.DemiBold
+                           text: "▶  Reprendre S" + seriesResumeEp.season + " É" + seriesResumeEp.episode + "  " + (seriesResumeEp.name || "")
+                                 + "  (" + Math.round((seriesResumeEp.progress || 0) * 100) + " %)" }
+                }
                 ListView {
-                    x: 30; y: 130; width: 700; height: parent.height - 170
-                    model: seriesEpisodes; currentIndex: epIndex; clip: true; spacing: 8
+                    id: epList
+                    x: 20; y: 490; width: parent.width - 40; height: parent.height - 500
+                    model: seriesEpisodes; currentIndex: epIndex; clip: true; spacing: 6
                     highlightMoveDuration: 150
+                    preferredHighlightBegin: 0; preferredHighlightEnd: 200; highlightRangeMode: ListView.ApplyRange
                     delegate: Rectangle {
-                        width: 700; height: 76; radius: 14
+                        width: epList.width; height: index === epIndex ? 118 : 60; radius: 14
                         color: index === epIndex ? "white" : "transparent"
+                        property bool isResume: !!seriesResumeEp.id && modelData.id === seriesResumeEp.id
                         Text {
-                            x: 24; anchors.verticalCenter: parent.verticalCenter; width: 650; elide: Text.ElideRight
-                            text: "S" + modelData.season + " É" + modelData.episode + "   " + modelData.name
-                            color: index === epIndex ? "#111" : fg; font.pixelSize: 26
+                            x: 24; y: 14; width: parent.width - 48; elide: Text.ElideRight
+                            text: (isResume ? "▶ " : "") + "S" + modelData.season + " É" + modelData.episode + "   " + modelData.name
+                                  + (modelData.duration ? "   ·   " + modelData.duration : "")
+                            color: index === epIndex ? "#111" : fg; font.pixelSize: 26; font.weight: isResume ? Font.Bold : Font.Normal
+                        }
+                        Text {
+                            visible: index === epIndex; x: 24; y: 54; width: parent.width - 48
+                            text: modelData.plot || ""; wrapMode: Text.WordWrap; maximumLineCount: 2; elide: Text.ElideRight
+                            color: "#333"; font.pixelSize: 21
                         }
                     }
                 }

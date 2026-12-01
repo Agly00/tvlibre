@@ -374,7 +374,18 @@ class Catalog(QObject):
 
     @Property("QVariantList", notify=changed)
     def seriesRows(self):
-        return self._series_rows
+        # « En cours » comme sur le téléphone : une affiche par série, sur l'épisode le plus récent
+        cont, seen = [], set()
+        for v in WATCH.in_progress("episode"):
+            it = v.get("item") or {}
+            sid = it.get("series")
+            if not sid or sid in seen:
+                continue
+            seen.add(sid)
+            cont.append({"id": sid, "name": it.get("seriesName") or it.get("name"), "poster": it.get("poster") or "",
+                         "kind": "series", "hue": 0.6, "progress": v["pos"] / max(1, v["dur"]),
+                         "sub": "S%s É%s" % (it.get("season"), it.get("episode"))})
+        return ([{"title": "En cours", "items": cont, "total": len(cont)}] if cont else []) + self._series_rows
 
     @Slot(str, result="QVariantList")
     def allItems(self, key):
@@ -525,12 +536,36 @@ class Catalog(QObject):
             return [{"id": "%se%d" % (series_id, i), "name": "Épisode %d" % (i + 1), "season": 1 + i // 8, "episode": 1 + i % 8,
                      "ext": "mkv", "kind": "episode"} for i in range(16)]
         info = self.xt.api("get_series_info", series_id=series_id) or {}
+        meta = info.get("info") or {}
+        # fiche de la série (comme le téléphone) : synopsis, affiche, genre, année, note
+        if not hasattr(self, "_smeta"):
+            self._smeta = {}
+        self._smeta[str(series_id)] = {
+            "name": meta.get("name") or "", "plot": (meta.get("plot") or "").strip(), "poster": meta.get("cover") or "",
+            "genre": meta.get("genre") or "", "year": (meta.get("releaseDate") or meta.get("release_date") or "")[:4],
+            "rating": str(meta.get("rating") or "")}
         out = []
         for season, eps in sorted((info.get("episodes") or {}).items(), key=lambda kv: int(kv[0])):
             for e in eps:
+                ei = e.get("info") or {}
                 out.append({"id": str(e.get("id")), "name": e.get("title") or "", "season": int(season),
-                            "episode": int(e.get("episode_num") or 0), "ext": e.get("container_extension") or "mp4", "kind": "episode"})
+                            "episode": int(e.get("episode_num") or 0), "ext": e.get("container_extension") or "mp4",
+                            "kind": "episode", "plot": (ei.get("plot") or "").strip(), "duration": ei.get("duration") or "",
+                            "series": str(series_id), "seriesName": meta.get("name") or "", "poster": meta.get("cover") or ""})
         return out
+
+    @Slot(str, result="QVariantMap")
+    def seriesMeta(self, series_id):
+        return dict(getattr(self, "_smeta", {}).get(str(series_id), {}))
+
+    @Slot(str, result="QVariantMap")
+    def seriesResume(self, series_id):
+        """Épisode en cours de la série (le plus récent), pour « Reprendre »"""
+        for v in WATCH.in_progress("episode"):
+            it = v.get("item") or {}
+            if it.get("series") == str(series_id):
+                return dict(it, progress=v["pos"] / max(1, v["dur"]))
+        return {}
 
 
 # ---------------------------------------------------------------- lecture (mpv)
@@ -2125,12 +2160,20 @@ class Remote(QObject):
                 PROBE.write("veille télé (HDMI-CEC)", prise=d, adresse=m.group(1) if m else "introuvable")
                 continue                                    # prise sans télé
             out = []
+            # adresse logique : réclamée à chaque fois (au démarrage télé éteinte, l'adaptateur restait « non
+            # enregistré » et la télé ignore une mise en veille venant d'un appareil non enregistré)
+            la = re.search(r"Logical Address(?:es)?\s*:\s*(.*)", pa)
+            if not la or "Not Configured" in pa or "15" in (la.group(1) if la else ""):
+                _sh(["cec-ctl", "-d", d, "--playback", "-S"], timeout=10)
             out.append(_sh(["cec-ctl", "-d", d, "--active-source", "phys-addr=" + m.group(1)], timeout=8))
             time.sleep(0.3)
             out.append(_sh(["cec-ctl", "-d", d, "--to", "0", "--standby"], timeout=8))
             out.append(_sh(["cec-ctl", "-d", d, "--to", "15", "--standby"], timeout=8))
             PROBE.write("veille télé (HDMI-CEC)", prise=d, adresse=m.group(1),
-                        retour=" | ".join((o or "").strip().splitlines()[-1][:80] if o else "" for o in out))
+                        logique=(la.group(1).strip()[:40] if la else "?"),
+                        retour=" | ".join(" / ".join(l.strip() for l in (o or "").splitlines()
+                                                     if re.search(r"Transmit|Tx|Nack|Not Ack|Error|Timeout|Abort", l))[:160]
+                                          for o in out))
 
     def set_standby(self, on):
         if on == self._standby:
