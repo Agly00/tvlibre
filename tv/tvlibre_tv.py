@@ -1240,6 +1240,18 @@ def drm_output():
                 # (720p 50 Hz : la liaison HDMI d'Agly, avec adaptateur, ne tient pas la 1080p 50 Hz — mire, 29/11)
     except Exception:
         pass
+    # La prise que le noyau voit réellement branchée avec une télé (EDID) prime sur le réglage enregistré
+    # (1/12 : réglage resté sur la prise 1, vide, mpv « connecteur débranché », écran du Pi sur le démarrage)
+    import glob
+    for st in sorted(glob.glob("/sys/class/drm/card*-HDMI-A-*/status")):
+        try:
+            d = os.path.dirname(st)
+            if open(st).read().strip() == "connected" and len(open(os.path.join(d, "edid"), "rb").read()) > 0:
+                conn = re.search(r"(HDMI-A-\d)$", d).group(1)
+                drm_output.device = "/dev/dri/" + re.search(r"(card\d+)-", os.path.basename(d)).group(1)
+                break
+        except Exception:
+            pass
     return conn, mode
 
 

@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import http.client, urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.23.0"
+VERSION = "1.23.1"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -3028,11 +3028,23 @@ class TvInstaller:
                     edid = 0
                 if edid > 0 and found is None:
                     card, found = m.group(1), int(m.group(2))
+        if found is not None:                       # dernière prise où la télé a été vue (télé éteinte : rien d'annoncé)
+            try:
+                open("/etc/tvlibre/hdmi-port", "w").write("%s %d\n" % (card, found))
+            except OSError:
+                pass
+        else:
+            try:
+                c, n = open("/etc/tvlibre/hdmi-port").read().split()
+                card, found = c, int(n)
+            except Exception:
+                pass
         return card or "card1", found
 
     def write_eglfs(self):
         card, port = self.hdmi_port()
-        port = port or 1
+        if port is None:                            # télé jamais vue et éteinte : on ne touche pas au réglage (30/11 :
+            return False                            #  bascule sur la prise 1, vide, écran du Pi resté sur le démarrage)
         # 1080p à 50 Hz : les chaînes européennes sont en 25/50 images/s ; à 60 Hz, une image sur deux restait
         # affichée 3 rafraîchissements au lieu de 2 (saccades visibles, 18 images affichées sur 25)
         outs = [{"name": "HDMI%d" % n, "mode": "1920x1080@50" if n == port else "off"} for n in (1, 2)]
@@ -3054,8 +3066,12 @@ class TvInstaller:
             if not os.path.exists(p):
                 continue
             line = open(p).read().strip()
-            want = "video=HDMI-A-%d:1920x1080@50D" % (port or 1)
-            if want in line.split() or (port is None and "video=HDMI-A-" in line):
+            # prise forcée « branchée » sans imposer de mode (le 1080p ne tient pas sur la liaison d'Agly ; un mode
+            # écrit ici est refusé par le pilote, « User-defined mode not supported ») : mpv choisit le 720p50
+            if port is None:
+                return
+            want = "video=HDMI-A-%d:D" % port
+            if want in line.split():
                 return
             if not os.path.exists(p + ".avant-tvlibre"):
                 shutil.copy(p, p + ".avant-tvlibre")
@@ -3343,7 +3359,7 @@ class DiagMailbox:
             m = re.match(r"^HDMI-?(\d)$", conn)               # nom eglfs (« HDMI2 ») → nom du noyau (« HDMI-A-2 »)
             if m:
                 conn = "HDMI-A-%s" % m.group(1)
-            want = "video=%s:1280x720@50D" % conn
+            want = "video=%s:D" % conn
             if want in line.split():
                 return "déjà en place (%s), rien à faire" % want
             parts = [x for x in line.split() if not re.match(r"video=HDMI", x)] + [want]
