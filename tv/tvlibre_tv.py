@@ -1759,7 +1759,8 @@ class Player(QObject):
 
     @Slot()
     def sleepLater(self):
-        QTimer.singleShot(1500, lambda: threading.Thread(target=self.sleep_output, daemon=True).start())
+        # signal coupé seulement après la séquence HDMI-CEC (source active, veille, alimentation) : ~6 s
+        QTimer.singleShot(7000, lambda: threading.Thread(target=self.sleep_output, daemon=True).start())
 
     @Slot()
     def wakeNow(self):
@@ -2272,6 +2273,9 @@ class Remote(QObject):
                 urllib.request.urlopen("http://127.0.0.1:8090/cec/veille", timeout=5).read()
             except Exception:
                 pass
+            # (source active d'abord, comme l'était l'Apple TV quand elle a éteint la télé)
+            out.append(_sh(["cec-ctl", "-d", d, "--to", "15", "--active-source", "phys-addr=" + m.group(1)], timeout=8))
+            time.sleep(3)
             out.append(_sh(["cec-ctl", "-d", d, "--to", "15", "--standby"], timeout=8))
             time.sleep(2)
             out.append(_sh(["cec-ctl", "-d", d, "--to", "15", "--report-power-status", "pwr-state=standby"], timeout=8))
@@ -2470,6 +2474,8 @@ def main():
     remote = Remote()
     remote.player = player
     remote.catalog = catalog                     # (messages de panne envoyés par le relais)
+    if not remote.standby and not args.demo:
+        threading.Thread(target=remote._cec_active, daemon=True).start()   # source active dès le démarrage
     remote.outputSleep.connect(player.sleepLater)          # (slots du lecteur : exécutés dans le fil de l'interface)
     remote.outputWake.connect(player.wakeNow)
     if remote.standby and not args.demo:

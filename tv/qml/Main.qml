@@ -850,9 +850,21 @@ Window {
             visible: mode === "vod" && (bannerVisible || player.paused)
             anchors.bottom: parent.bottom; anchors.bottomMargin: 50
             anchors.horizontalCenter: parent.horizontalCenter
-            width: 1700; height: 170; radius: 30
+            width: 1700; height: 210; radius: 30
             color: "#e6141418"
             Text { x: 40; y: 26; width: 1400; elide: Text.ElideRight; text: player.item.name || ""; color: fg; font.pixelSize: 34; font.weight: Font.Bold }
+            // langue et sous-titres en cours, et comment les changer
+            Text {
+                x: 40; y: 150; width: parent.width - 80; elide: Text.ElideRight; font.pixelSize: 24; color: dim
+                text: {
+                    var t = player.tracks, a = "", sub = "désactivés"
+                    for (var i = 0; i < t.length; i++) {
+                        if (t[i].selected && t[i].type === "audio") a = t[i].label
+                        if (t[i].selected && t[i].type === "sub") sub = t[i].label
+                    }
+                    return (a ? "Langue : " + a + "   ·   " : "") + "Sous-titres : " + sub + "        ▼  changer la langue ou les sous-titres"
+                }
+            }
             Text { anchors.right: parent.right; anchors.rightMargin: 40; y: 30; text: player.paused ? "En pause" : ""; color: accent; font.pixelSize: 26; font.weight: Font.DemiBold }
             Item {
                 x: 40; y: 96; width: parent.width - 80; height: 40
