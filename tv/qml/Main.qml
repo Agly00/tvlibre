@@ -12,7 +12,7 @@ Window {
     color: offscreenUi ? "#010001" : (externalVideo ? "transparent" : "black")   // (#010001 : clé rendue transparente avant mpv)
     // Vidéo à part : pendant la lecture sans rien à montrer par-dessus, l'interface se retire (cage affiche la
     // vidéo seule, sans recomposition ; flashs noirs et saccades vus avec l'interface transparente au-dessus)
-    readonly property bool overlayNeeded: mode === "menu" || bannerVisible || player.paused || remote.updateReady
+    readonly property bool overlayNeeded: mode === "menu" || tracksOpen || bannerVisible || player.paused || remote.updateReady
                                           || noticeText !== "" || remote.standby || !player.playing
                                           || volBox.opacity > 0 || toast !== ""
     // (les coupures en série du 29/11 venaient de l'affichage direct, désactivé depuis dans run.sh)
@@ -200,12 +200,35 @@ Window {
         }
     }
 
+    // Pistes son / sous-titres (▼ pendant un film ou un épisode), comme le lecteur du téléphone
+    property bool tracksOpen: false
+    property int trackIndex: 0
+    function trackItems() {
+        var t = player.tracks, a = [], subs = [], anySub = false
+        for (var i = 0; i < t.length; i++) {
+            if (t[i].type === "audio") a.push(t[i]); else { subs.push(t[i]); if (t[i].selected) anySub = true }
+        }
+        return a.concat([{ type: "sub", id: 0, label: "Sous-titres désactivés", selected: !anySub }]).concat(subs)
+    }
     function vodKey(k) {
+        if (tracksOpen) {
+            var items = trackItems()
+            if (k === "up") trackIndex = Math.max(0, trackIndex - 1)
+            else if (k === "down") trackIndex = Math.min(items.length - 1, trackIndex + 1)
+            else if (k === "ok") { var it = items[trackIndex]; if (it) player.selectTrack(it.type, it.id) }
+            else if (k === "back" || k === "left" || k === "right") tracksOpen = false
+            return
+        }
         if (k === "left") { player.seekBy(-10); showBanner() }
         else if (k === "right") { player.seekBy(30); showBanner() }
         else if (k === "ok" || k === "play") { player.togglePause(); showBanner() }
-        else if (k === "up" || k === "down") showBanner()
-        else if (k === "back" || k === "menu") { player.stop(); mode = "menu"; area = page === 0 ? "rail" : "rows" }   // film : arrêt net
+        else if (k === "down") { trackIndex = 0; tracksOpen = true }
+        else if (k === "up") showBanner()
+        else if (k === "back" || k === "menu") {
+            // le menu revient tout de suite ; l'arrêt du flux suit sans bloquer (serveur muet…)
+            tracksOpen = false; mode = "menu"; area = page === 0 ? "rail" : backArea
+            Qt.callLater(player.stop)
+        }
     }
 
     function menuKey(k) {
@@ -742,6 +765,40 @@ Window {
                         }
                     }
                 }
+            }
+        }
+
+        // ------------------------------------------------ pistes son / sous-titres (film, épisode)
+        Rectangle {
+            visible: tracksOpen && mode === "vod"
+            anchors.right: parent.right; anchors.top: parent.top; anchors.bottom: parent.bottom; anchors.margins: 40
+            width: 620; radius: 22; color: "#0e0e11"
+            Column {
+                anchors.fill: parent; anchors.margins: 30; spacing: 8
+                Text { text: "Son et sous-titres"; color: fg; font.pixelSize: 34; font.weight: Font.Bold }
+                Text { text: "▲▼ choisir · OK appliquer · Retour fermer"; color: dim; font.pixelSize: 20 }
+                Item { width: 1; height: 10 }
+                Repeater {
+                    model: tracksOpen ? trackItems() : []
+                    delegate: Column {
+                        width: 560
+                        Text {
+                            visible: index === 0 || (modelData.type !== trackItems()[index - 1].type)
+                            text: modelData.type === "audio" ? "Langue" : "Sous-titres"; color: accent; font.pixelSize: 22
+                            topPadding: 10; bottomPadding: 4
+                        }
+                        Rectangle {
+                            width: 560; height: 54; radius: 12
+                            color: index === trackIndex ? "white" : "transparent"
+                            Text {
+                                x: 18; anchors.verticalCenter: parent.verticalCenter; width: parent.width - 36; elide: Text.ElideRight
+                                text: (modelData.selected ? "✓  " : "     ") + modelData.label
+                                color: index === trackIndex ? "#111" : fg; font.pixelSize: 25
+                            }
+                        }
+                    }
+                }
+                Text { visible: tracksOpen && trackItems().length <= 1; text: "Aucune autre piste dans ce fichier."; color: dim; font.pixelSize: 22 }
             }
         }
 

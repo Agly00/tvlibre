@@ -1508,6 +1508,7 @@ def save_volume(v):
 class Player(QObject):
     streamFailed = Signal()
     liveStuck = Signal(str)
+    tracksChanged = Signal()
     ended = Signal(str)
     mpvDied = Signal()
     qualityLow = Signal()
@@ -1721,6 +1722,11 @@ class Player(QObject):
         @self.mpv.property_observer("pause")
         def _pause(_n, v):
             self._paused = bool(v)
+
+        @self.mpv.property_observer("track-list")
+        def _tracks(_n, v):
+            self._tracks = v or []
+            self.tracksChanged.emit()
 
         @self.mpv.event_callback("end-file")
         def _end(ev):
@@ -1977,11 +1983,13 @@ class Player(QObject):
 
     @Slot()
     def stop(self):
-        try:
-            from vodproxy import CLIENT as PROXY
-            PROXY.close()                           # connexion au serveur libérée tout de suite
-        except Exception:
-            pass
+        def close_proxy():
+            try:
+                from vodproxy import CLIENT as PROXY
+                PROXY.close()                       # connexion au serveur libérée (en fond : ne bloque pas le menu)
+            except Exception:
+                pass
+        threading.Thread(target=close_proxy, daemon=True).start()
         self._stop_inner()
 
     def _stop_inner(self):
@@ -1990,17 +1998,42 @@ class Player(QObject):
         if it and it.get("kind") in ("movie", "episode") and self._dur > 0 and self._pos > 5:
             WATCH.save(it["kind"] + ":" + it["id"], {"kind": it["kind"], "item": it, "pos": self._pos, "dur": self._dur, "t": time.time()})
         if self.mpv:
-            self.mpv.mute = True                      # silence immédiat, même si l'arrêt du flux tarde
-            self.mpv.command("stop")
-            self.mpv.mute = False
+            # sans attendre mpv (serveur muet, mpv occupé : le retour au menu ne doit jamais rester bloqué)
+            self.mpv.send(["set_property", "mute", True])
+            self.mpv.send(["stop"])
+            self.mpv.send(["set_property", "mute", False])
         self._playing = False
         self._cur_url = None
         self.changed.emit()
 
+    # Pistes son et sous-titres (comme le lecteur du téléphone) : liste tenue à jour par mpv, choix envoyé sans attendre
+    @Property("QVariantList", notify=tracksChanged)
+    def tracks(self):
+        out = []
+        for t in getattr(self, "_tracks", []) or []:
+            if t.get("type") not in ("audio", "sub"):
+                continue
+            lang = (t.get("lang") or "").lower()
+            name = {"fre": "Français", "fra": "Français", "fr": "Français", "eng": "Anglais", "en": "Anglais",
+                    "ger": "Allemand", "deu": "Allemand", "ita": "Italien", "spa": "Espagnol", "por": "Portugais",
+                    "ara": "Arabe", "jpn": "Japonais"}.get(lang, lang.upper() or "Piste %s" % t.get("id"))
+            extra = " · ".join(x for x in (t.get("title") or "", (t.get("codec") or "").upper() if t.get("type") == "audio" else "",
+                                           "forcés" if t.get("forced") else "") if x)
+            out.append({"type": t["type"], "id": t.get("id"), "label": name + (" (" + extra + ")" if extra else ""),
+                        "selected": bool(t.get("selected"))})
+        return out
+
+    @Slot(str, int)
+    def selectTrack(self, kind, tid):
+        """kind « audio » ou « sub » ; tid 0 = sous-titres désactivés"""
+        if self.mpv:
+            self.mpv.send(["set_property", "aid" if kind == "audio" else "sid", tid if tid > 0 else "no"])
+
     @Slot()
     def togglePause(self):
         if self.mpv:
-            self.mpv.pause = not self.mpv.pause
+            self.mpv.send(["cycle", "pause"])
+            self._paused = not self._paused
         else:
             self._paused = not self._paused
         self.changed.emit()
@@ -2008,7 +2041,7 @@ class Player(QObject):
     @Slot(float)
     def seekBy(self, s):
         if self.mpv:
-            self.mpv.seek(s, reference="relative", precision="keyframes")
+            self.mpv.send(["seek", s, "relative+keyframes"])
         else:
             self._pos = max(0, self._pos + s)
         self.tick.emit()
@@ -2205,6 +2238,16 @@ class Remote(QObject):
                              daemon=True).start()
 
     @staticmethod
+    def _cec_active():
+        """Au réveil, le Pi s'annonce source active (comme l'Apple TV) : la LG le lie à sa synchronisation d'alimentation"""
+        import glob
+        time.sleep(3)
+        for d in sorted(glob.glob("/dev/cec*")):
+            m = re.search(r"Physical Address\s*:\s*([0-9a-f.]+)", _sh(["cec-ctl", "-d", d], timeout=8) or "")
+            if m and m.group(1) not in ("f.f.f.f", "15.15.15.15"):
+                _sh(["cec-ctl", "-d", d, "--to", "15", "--active-source", "phys-addr=" + m.group(1)], timeout=8)
+
+    @staticmethod
     def _cec_off():
         """Éteindre la télé : mise en veille demandée à la télé (HDMI-CEC) ; réponse notée par la sonde."""
         import glob
@@ -2222,9 +2265,16 @@ class Remote(QObject):
             la = re.search(r"Logical Address(?:es)?\s*:\s*(.*)", pa)
             if not la or "Not Configured" in pa or "15" in (la.group(1) if la else ""):
                 _sh(["cec-ctl", "-d", d, "--playback", "--osd-name", "TV Libre", "--vendor-id", "0x001582"], timeout=10)
-            # Mise en veille seule, comme jusqu'au 29/11 13:38 (version qui éteignait la télé) : l'annonce « source
-            # active » envoyée juste avant réveillait la LG et annulait la veille
-            out.append(_sh(["cec-ctl", "-d", d, "--to", "0", "--standby"], timeout=8))
+            # Séquence exacte de l'Apple TV, captée sur ce réseau HDMI le 1/12 à 22:36 : « Standby » à tous, puis 2 s
+            # plus tard « mon alimentation : veille » à tous ; la LG s'éteint à ce second message. Le répondeur
+            # du Pi (qui dirait « allumé ») est suspendu pendant ce temps par le relais.
+            try:
+                urllib.request.urlopen("http://127.0.0.1:8090/cec/veille", timeout=5).read()
+            except Exception:
+                pass
+            out.append(_sh(["cec-ctl", "-d", d, "--to", "15", "--standby"], timeout=8))
+            time.sleep(2)
+            out.append(_sh(["cec-ctl", "-d", d, "--to", "15", "--report-power-status", "pwr-state=standby"], timeout=8))
             PROBE.write("veille télé (HDMI-CEC)", prise=d, adresse=m.group(1),
                         logique=(la.group(1).strip()[:40] if la else "?"),
                         retour=" | ".join(" / ".join(l.strip() for l in (o or "").splitlines()
@@ -2252,6 +2302,7 @@ class Remote(QObject):
             self.awake_since = time.time()
             self.outputWake.emit()
             self._cec("--image-view-on")
+            threading.Thread(target=self._cec_active, daemon=True).start()
             PROBE.write("réveil")
         self.standbyChanged.emit()
 

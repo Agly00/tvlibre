@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import http.client, urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.24.1"
+VERSION = "1.24.2"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -3912,6 +3912,7 @@ def diagnose_outage(source=""):
 # fabricant Pulse-Eight, celui de libcec / Kodi) et un répondeur (cec-follower) tourne en continu sur chaque prise.
 CEC_IDENT = ["--playback", "--osd-name", "TV Libre", "--vendor-id", "0x001582"]
 CEC_FOLLOWERS = {}
+CEC_PAUSE = [0.0]                # veille : répondeurs suspendus jusqu'à cette heure (ils diraient « allumé »)
 
 
 def cec_identity_loop():
@@ -3925,6 +3926,8 @@ def cec_identity_loop():
                     sh(["cec-ctl", "-d", d] + CEC_IDENT, timeout=10)
                     log("HDMI-CEC : identité « TV Libre » prise sur", d)
                 p = CEC_FOLLOWERS.get(d)
+                if time.time() < CEC_PAUSE[0]:
+                    continue
                 if p is None or p.poll() is not None:
                     if not shutil.which("cec-follower"):
                         if not warned:
@@ -4500,6 +4503,16 @@ class Handler(BaseHTTPRequestHandler):
         u = urllib.parse.urlparse(self.path)
         q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
         try:
+            if u.path == "/cec/veille":
+                if not self.client_address[0].startswith("127."):
+                    return self.js({"error": "local seulement"}, 403)
+                CEC_PAUSE[0] = time.time() + 120
+                for p in list(CEC_FOLLOWERS.values()):
+                    try:
+                        p.terminate()
+                    except Exception:
+                        pass
+                return self.js({"ok": True})
             if u.path == "/diag/panne":
                 if not self.client_address[0].startswith("127."):
                     return self.js({"error": "local seulement"}, 403)
