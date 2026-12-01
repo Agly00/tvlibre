@@ -1722,9 +1722,52 @@ class Player(QObject):
             elif r.endswith("eof") or reason == 0:
                 self.ended.emit("fin du flux")
 
+    # Veille : signal HDMI coupé, comme l'Apple TV qui s'endort (la LG refuse la veille HDMI-CEC d'un autre appareil) :
+    # mpv arrêté, puis l'écran de secours du noyau éteint (« blank » 4 = sortie coupée) ; la télé affiche « pas de
+    # signal » et s'éteint seule selon son réglage. Réveil : sortie rallumée et mpv relancé.
+    def sleep_output(self):
+        if not (DRM_VIDEO and self.mpv) or getattr(self, "_asleep", False):
+            return
+        self._asleep = True
+        try:
+            self.mpv.proc.terminate()
+            self.mpv.proc.wait(timeout=5)
+        except Exception:
+            pass
+        time.sleep(1)
+        self._blank("4")
+        print("veille : signal HDMI coupé", flush=True)
+
+    @Slot()
+    def sleepLater(self):
+        QTimer.singleShot(1500, lambda: threading.Thread(target=self.sleep_output, daemon=True).start())
+
+    @Slot()
+    def wakeNow(self):
+        self.wake_output()
+
+    def wake_output(self):
+        if not getattr(self, "_asleep", False):
+            return
+        self._blank("0")
+        self._asleep = False
+        self._respawn()
+        print("réveil : signal HDMI rétabli", flush=True)
+
+    @staticmethod
+    def _blank(v):
+        import glob
+        for f in glob.glob("/sys/class/graphics/fb*/blank"):
+            try:
+                open(f, "w").write(v)
+            except OSError:
+                pass
+
     def _respawn(self):
         """mpv s'est arrêté : relancé (environ 2 s), l'interface remise au-dessus, la lecture reprise au même point.
         Au-delà de 3 arrêts par minute, l'app entière redémarre."""
+        if getattr(self, "_asleep", False):
+            return                                   # (veille : mpv arrêté exprès, signal coupé)
         now = time.time()
         self._deaths = [t for t in self._deaths if now - t < 60] + [now]
         if len(self._deaths) > 3:
@@ -2063,6 +2106,8 @@ class Remote(QObject):
     mireRequest = Signal()
     stopRequest = Signal()
     standbyChanged = Signal()
+    outputSleep = Signal()
+    outputWake = Signal()
 
     # Veille (télécommande du téléphone) : l'app lâche la connexion du compte, écran noir, téléviseur en veille
     # par HDMI-CEC ; le téléphone a alors la priorité. Réveil : téléviseur rallumé sur cette entrée.
@@ -2188,9 +2233,11 @@ class Remote(QObject):
         if on:
             self.stopRequest.emit()
             threading.Thread(target=self._cec_off, daemon=True).start()
+            self.outputSleep.emit()                  # (signal : traité dans le fil de l'interface)
             PROBE.write("veille")
         else:
             self.awake_since = time.time()
+            self.outputWake.emit()
             self._cec("--image-view-on")
             PROBE.write("réveil")
         self.standbyChanged.emit()
@@ -2337,6 +2384,10 @@ def main():
     remote = Remote()
     remote.player = player
     remote.catalog = catalog                     # (messages de panne envoyés par le relais)
+    remote.outputSleep.connect(player.sleepLater)          # (slots du lecteur : exécutés dans le fil de l'interface)
+    remote.outputWake.connect(player.wakeNow)
+    if remote.standby and not args.demo:
+        QTimer.singleShot(4000, lambda: threading.Thread(target=player.sleep_output, daemon=True).start())
     if player.external:
         player.on_mpv_key(lambda k: remote.key.emit(k))
     remote.reload.connect(catalog.reapply)

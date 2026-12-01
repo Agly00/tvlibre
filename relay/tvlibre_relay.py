@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import http.client, urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.23.6"
+VERSION = "1.23.7"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -3342,6 +3342,29 @@ class DiagMailbox:
                 return c.recv(65536).decode("utf-8", "replace")
             except OSError as e:
                 return "erreur : %s" % e
+        if a == "logos":
+            # logos des chaînes (Xtream) : quelques-uns téléchargés depuis le Pi, réponse exacte de chaque site
+            try:
+                cfg = json.load(open("/etc/tvlibre/tv.json"))
+                q = urllib.parse.urlencode({"username": cfg["username"], "password": cfg["password"], "action": "get_live_streams"})
+                req = urllib.request.Request(cfg["server"].rstrip("/") + "/player_api.php?" + q, headers={"User-Agent": "VLC/3.0.21 LibVLC/3.0.21"})
+                sts = json.loads(urllib.request.urlopen(req, timeout=40).read())
+            except Exception as e:
+                return "liste des chaînes indisponible : %s" % mask_secrets(str(e))[:150]
+            hosts = {}
+            for st in sts:
+                u = st.get("stream_icon") or ""
+                h = urllib.parse.urlparse(u).hostname
+                if h:
+                    hosts.setdefault(h, []).append(u)
+            out = ["%d chaînes, logos sur %d sites ; les plus fréquents :" % (len(sts), len(hosts))]
+            for h, us in sorted(hosts.items(), key=lambda kv: -len(kv[1]))[:6]:
+                u = us[0]
+                for label, cmd in (("curl", ["curl", "-sS", "-o", "/dev/null", "-w", "%{http_code} %{http_version} %{time_total}s", "--max-time", "10", u]),
+                                   ("curl http1.1", ["curl", "-sS", "--http1.1", "-o", "/dev/null", "-w", "%{http_code} %{time_total}s", "--max-time", "10", u])):
+                    r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+                    out.append("  %s (%d logos) · %s : %s %s" % (h, len(us), label, r.stdout.strip(), r.stderr.strip()[:80]))
+            return "\n".join(out)
         if a == "cec_essai":
             # Essais d'extinction de la télé (HDMI-CEC), une variante par appel, avec l'état d'alimentation de la
             # télé lu avant et 4 s après (sa propre réponse) : on garde celle qui l'éteint
