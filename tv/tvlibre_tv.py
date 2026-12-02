@@ -2029,8 +2029,19 @@ class Player(QObject):
         verdict, age = snap.get("diag_verdict"), snap.get("diag_age_s")
         err = snap.get("derniere_erreur") or ""
         if "458" in err and (snap.get("echecs") or 0) > 0:
-            st["title"] = "Le fournisseur refuse : compte déjà utilisé ailleurs (une seule connexion) · nouvel essai"
-            st["detail"] = "Retour pour revenir au menu · " + st["detail"]
+            c = snap.get("compte") or {}
+            wait = max(1, round(snap.get("reessai_dans_s") or 0))
+            st["title"] = "Le fournisseur refuse : compte déjà utilisé (une seule connexion) · nouvel essai dans %d s" % wait
+            if c.get("restantes"):
+                d = "compte encore pris par : " + ", ".join(c["restantes"])
+            elif c.get("erreur"):
+                d = "vérification des connexions impossible (%s)" % c["erreur"]
+            elif c:
+                d = "toutes nos connexions sont fermées" + (" (" + ", ".join(c["fermees"]) + ")" if c.get("fermees") else "") \
+                    + " · le fournisseur libère la session"
+            else:
+                d = "vérification des connexions en cours"
+            st["detail"] = d + " · refus %d · Retour pour revenir au menu" % (snap.get("refus_458") or 1)
         elif snap.get("diag_en_cours"):
             st["title"] = "Serveur muet depuis %d s · diagnostic VPN / fournisseur en cours" % muet
         elif verdict and age is not None and age < 120 and muet > 5:

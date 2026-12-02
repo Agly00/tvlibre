@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import http.client, urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.24.9"
+VERSION = "1.24.10"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -2503,6 +2503,73 @@ class Recorder:
 RECORDER = Recorder()
 
 
+def free_account(keep_pid=0, hosts=()):
+    """Refus « compte déjà utilisé » (HTTP 458) pendant un film : tout ce qui, sur le Raspberry, tient une connexion au
+    fournisseur est fermé (ancien intermédiaire des films resté ouvert, enregistrement mis en pause), pour que le
+    nouvel essai parte d'un compte libre. Ce qu'on ne coupe pas sans le demander (lecture du téléphone par le relais,
+    direct en cours d'enregistrement) est signalé."""
+    import socket as _so
+    Sessions.remote_busy_until = time.time() + 90                 # enregistrements en pause
+    names = {h.split(":")[0] for h in hosts if h}
+    try:
+        srv = json.load(open("/etc/tvlibre/tv.json")).get("server", "")
+        if srv:
+            names.add(urllib.parse.urlsplit(srv).hostname or "")
+    except Exception:
+        pass
+    if GUARD.upstream_host:
+        names.add(GUARD.upstream_host.split(":")[0])
+    ips = set()
+    for n in filter(None, names):
+        try:
+            ips.update(a[4][0] for a in _so.getaddrinfo(n, None))
+        except Exception:
+            pass
+    closed, left = [], []
+
+    def scan():
+        found = []
+        for line in sh(["ss", "-tnpH", "state", "established"], timeout=5).splitlines():
+            f = line.split()
+            peer = next((x for x in f[2:4] if ":" in x
+                         and x.rsplit(":", 1)[0].strip("[]").replace("::ffff:", "") in ips), None)
+            if not peer:
+                continue
+            for pid in re.findall(r"pid=(\d+)", line):
+                found.append(int(pid))
+        return found
+
+    for _ in range(3):
+        pids = scan()
+        for pid in sorted(set(pids)):
+            if pid == keep_pid:
+                continue
+            try:
+                cmd = open("/proc/%d/cmdline" % pid).read().replace("\0", " ")
+            except OSError:
+                continue
+            if "vodproxy.py" in cmd:
+                try:
+                    os.kill(pid, 15)
+                    closed.append("ancien intermédiaire des films (%d)" % pid)
+                except OSError:
+                    pass
+            elif pid == os.getpid():
+                if RECORDER.current and not SESSIONS.describe():
+                    closed.append("enregistrement mis en pause")
+                else:
+                    kinds = sorted({d["kind"] for d in SESSIONS.describe() if d["kind"] not in ("local", "idle")})
+                    left.append("lecture par le relais (téléphone ou enregistrement du direct : %s)" % ", ".join(kinds or ["?"]))
+            else:
+                left.append(cmd.split(" ")[0].rsplit("/", 1)[-1] or "processus %d" % pid)
+        if not [p for p in pids if p != keep_pid and p not in (os.getpid(),)] and not left:
+            break
+        time.sleep(2)
+    res = {"hotes": len(ips), "fermees": sorted(set(closed)), "restantes": sorted(set(left))}
+    log("compte occupé (458) : vérification", json.dumps(res, ensure_ascii=False))
+    return res
+
+
 # ---------------------------------------------------------------- WireGuard : l'app joint le Raspberry de partout
 
 WG_DIR = "/etc/tvlibre/wg"
@@ -4696,6 +4763,12 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == "/busy":
                 Sessions.remote_busy_until = time.time() + 90
                 return self.js({"ok": True})
+            if u.path == "/compte/liberer":
+                if self.client_address[0] != "127.0.0.1":
+                    return self.js({"error": "local seulement"}, 403)
+                q = urllib.parse.parse_qs(u.query)
+                keep = int((q.get("garder") or ["0"])[0] or 0)
+                return self.js(free_account(keep, (q.get("hotes") or [""])[0].split(",")))
             if u.path == "/rec/list":
                 return self.js({"storage": status()["storage"], "items": RECORDER.listing()})
             if u.path == "/rec/delete":

@@ -64,11 +64,23 @@ class Film:
         # état montré à l'écran (bandeau d'état du film)
         self.fails = 0                       # échecs de connexion d'affilée
         self.last_error = ""
+        self.hosts = set()                   # serveurs contactés (redirections comprises)
+        self.refus = 0                       # refus « compte déjà utilisé » (HTTP 458) d'affilée
+        self.compte = None                   # (heure, vérification du relais)
         self.retry_at = 0.0                  # prochain essai prévu
         self.diag_running = False
         self.diag = None                     # (heure, verdict, remède)
         threading.Thread(target=self._fetch_loop, daemon=True).start()
         threading.Thread(target=self._outage_watch, daemon=True).start()
+
+    def _free_account(self):
+        try:
+            q = urllib.parse.urlencode({"garder": os.getpid(), "hotes": ",".join(sorted(self.hosts))})
+            r = json.loads(urllib.request.urlopen(RELAY + "/compte/liberer?" + q, timeout=20).read())
+        except Exception as e:
+            r = {"erreur": str(e)[:80]}
+        self.log("films : compte occupé (458), vérification : %s" % json.dumps(r, ensure_ascii=False))
+        return r
 
     def _outage_watch(self):
         """Flux muet depuis 20 s alors que la réserve est basse (ou qu'une lecture attend) : le relais fait le
@@ -148,6 +160,7 @@ class Film:
                         reessai_dans_s=round(max(0.0, self.retry_at - now), 1),
                         attente_lecture=self.waiting is not None, tout_charge=done,
                         diag_en_cours=self.diag_running, derniere_erreur=self.last_error if self.fails else "",
+                        refus_458=self.refus, compte=self.compte[1] if self.compte and self.refus else None,
                         diag_verdict=self.diag[1] if self.diag else "", diag_remede=self.diag[2] if self.diag else "",
                         diag_age_s=round(now - self.diag[0]) if self.diag else None)
 
@@ -203,10 +216,18 @@ class Film:
                 self._stream_from(target)
                 backoff = 1.0
                 self.fails = 0
+                self.refus = 0
             except Exception as e:
                 self.stats["erreurs"] += 1
                 self.fails += 1
                 self.last_error = str(e)[:80]
+                if "HTTP 458" in str(e):
+                    # Compte déjà utilisé : notre connexion est fermée (r.close dans _open), le relais ferme tout ce qui
+                    # tient encore le compte sur le Raspberry, puis essais espacés (le fournisseur garde la session
+                    # quelques dizaines de secondes ; des essais rapprochés la prolongent)
+                    self.refus += 1
+                    self.compte = (time.time(), self._free_account())
+                    backoff = max(backoff, (15.0, 30.0, 60.0)[min(self.refus, 3) - 1])
                 if "timed out" in str(e).lower():
                     self.stats["relances_muettes"] += 1
                 self.log("films : connexion interrompue (%s), reprise dans %.0f s" % (str(e)[:80], backoff))
@@ -225,6 +246,7 @@ class Film:
         url = self.url
         for _ in range(6):
             u = urllib.parse.urlsplit(url)
+            self.hosts.add(u.netloc)
             cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
             conn = cls(u.hostname, u.port, timeout=CONNECT_S)
             path = (u.path or "/") + ("?" + u.query if u.query else "")
@@ -248,6 +270,7 @@ class Film:
         with self.cond:
             self.stats["connexions"] += 1
             self.fails = 0                   # (le serveur a répondu)
+            self.refus = 0
             if r.status == 206:
                 cr = r.headers.get("Content-Range", "")
                 if "/" in cr and cr.rsplit("/", 1)[1].isdigit():
