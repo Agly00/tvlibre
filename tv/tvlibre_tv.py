@@ -2027,7 +2027,11 @@ class Player(QObject):
         st["detail"] = "réserve %s · reçu %d ko/s pour %d ko/s nécessaires · connexion %s" % (
             self._dur_txt(ahead), rate, need, "ouverte" if snap.get("connexion_ouverte") else "fermée")
         verdict, age = snap.get("diag_verdict"), snap.get("diag_age_s")
-        if snap.get("diag_en_cours"):
+        err = snap.get("derniere_erreur") or ""
+        if "458" in err and (snap.get("echecs") or 0) > 0:
+            st["title"] = "Le fournisseur refuse : compte déjà utilisé ailleurs (une seule connexion) · nouvel essai"
+            st["detail"] = "Retour pour revenir au menu · " + st["detail"]
+        elif snap.get("diag_en_cours"):
             st["title"] = "Serveur muet depuis %d s · diagnostic VPN / fournisseur en cours" % muet
         elif verdict and age is not None and age < 120 and muet > 5:
             st["title"] = self.DIAG_TEXT.get(verdict, "Panne : %s" % verdict)
@@ -2164,6 +2168,25 @@ class Player(QObject):
                 pass
         threading.Thread(target=close_proxy, daemon=True).start()
         self._stop_inner()
+        if self.external and self.mpv:
+            threading.Thread(target=self._stop_guard, args=(self.mpv,), daemon=True).start()
+
+    def _stop_guard(self, m):
+        """Retour au menu : mpv bloqué dans une reconnexion (serveur muet, refus du fournisseur) n'obéit plus à « stop »
+        et, comme il affiche aussi l'interface, le menu restait invisible (vu le 02/12 à 19:45). S'il n'est pas revenu
+        au repos en 3 s, il est relancé à vide : le menu réapparaît."""
+        time.sleep(3)
+        if self._playing or m is not self.mpv:
+            return                                     # (nouvelle lecture entre-temps, ou mpv déjà relancé)
+        idle = m.get("idle-active")
+        if idle is True:
+            return
+        print("retour au menu : mpv ne répond pas (%s), relancé à vide" % idle, flush=True)
+        PROBE.event("mpv relancé (retour bloqué)")
+        try:
+            m.proc.terminate()
+        except Exception:
+            pass
 
     def _stop_inner(self):
         PROBE.end("arrêt")
@@ -2568,6 +2591,9 @@ def serve_remote(remote, player, port=8091):
                 self.wfile.write(body)
                 return
             if u.path == "/key" and q.get("k") in ("up", "down", "left", "right", "ok", "back", "play", "menu"):
+                LAST_KEY[0] = time.monotonic()
+                if q["k"] in ("back", "menu") and player._playing:
+                    print("touche %s pendant la lecture (téléphone)" % q["k"], flush=True)
                 remote.key.emit(q["k"])
                 return self.reply(200, {"ok": True})
             if u.path == "/state":

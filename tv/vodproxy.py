@@ -63,6 +63,7 @@ class Film:
         self.slow_until = 0.0                # fournisseur qui bride : essais espacés jusque-là
         # état montré à l'écran (bandeau d'état du film)
         self.fails = 0                       # échecs de connexion d'affilée
+        self.last_error = ""
         self.retry_at = 0.0                  # prochain essai prévu
         self.diag_running = False
         self.diag = None                     # (heure, verdict, remède)
@@ -146,7 +147,7 @@ class Film:
                         muet_s=round(now - self.last_data, 1), echecs=self.fails,
                         reessai_dans_s=round(max(0.0, self.retry_at - now), 1),
                         attente_lecture=self.waiting is not None, tout_charge=done,
-                        diag_en_cours=self.diag_running,
+                        diag_en_cours=self.diag_running, derniere_erreur=self.last_error if self.fails else "",
                         diag_verdict=self.diag[1] if self.diag else "", diag_remede=self.diag[2] if self.diag else "",
                         diag_age_s=round(now - self.diag[0]) if self.diag else None)
 
@@ -205,6 +206,7 @@ class Film:
             except Exception as e:
                 self.stats["erreurs"] += 1
                 self.fails += 1
+                self.last_error = str(e)[:80]
                 if "timed out" in str(e).lower():
                     self.stats["relances_muettes"] += 1
                 self.log("films : connexion interrompue (%s), reprise dans %.0f s" % (str(e)[:80], backoff))
