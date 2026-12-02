@@ -37,6 +37,8 @@ CONNECT_S = 30                   # (app iPhone : 30 s pour qu'une connexion rép
 CRITICAL_AHEAD_S = 60
 CRITICAL_RATE = 1.3
 CYCLE_MIN_INTERVAL = 180
+URGENT_AHEAD_S = 15              # réserve presque vide et débit bridé : relance d'urgence, même avant les 3 min
+URGENT_MIN_INTERVAL = 45
 PORT = 8093
 RELAY = "http://127.0.0.1:8090"
 
@@ -59,6 +61,11 @@ class Film:
                       "derniere_relance": 0.0, "erreurs": 0}
         self.last_data = time.time()
         self.slow_until = 0.0                # fournisseur qui bride : essais espacés jusque-là
+        # état montré à l'écran (bandeau d'état du film)
+        self.fails = 0                       # échecs de connexion d'affilée
+        self.retry_at = 0.0                  # prochain essai prévu
+        self.diag_running = False
+        self.diag = None                     # (heure, verdict, remède)
         threading.Thread(target=self._fetch_loop, daemon=True).start()
         threading.Thread(target=self._outage_watch, daemon=True).start()
 
@@ -76,12 +83,16 @@ class Film:
             if not low or now - self.last_data < 20 or now - last < 90:
                 continue
             last = now
+            self.diag_running = True
             try:
                 r = json.loads(urllib.request.urlopen(RELAY + "/diag/panne?source=film", timeout=150).read())
             except Exception as e:
                 self.log("films : diagnostic de panne impossible (%s)" % e)
                 continue
+            finally:
+                self.diag_running = False
             self.stats["diagnostic"] = "%s (%s)" % (r.get("verdict"), r.get("remede"))
+            self.diag = (time.time(), r.get("verdict") or "", r.get("remede") or "")
             if r.get("verdict") in ("fournisseur", "compte"):
                 self.slow_until = time.time() + 180
 
@@ -125,10 +136,19 @@ class Film:
         with self.cond:
             fr = self.film_rate()
             ab = self.ahead_bytes()
+            now = time.time()
+            p = self.reader_pos()
+            done = self.total is not None and self._contig_end(p) >= self.total
             return dict(self.stats, avance_s=round(ab / fr, 1), avance_mo=round(ab / 1e6, 1),
                         debit_ko_s=round(self._rate(self.received, 10) / 1e3), film_ko_s=round(fr / 1e3),
                         connexion_ouverte=self.conn_pos is not None,
-                        memoire_mo=round(sum(len(c) for c in self.chunks.values()) / 1e6))
+                        memoire_mo=round(sum(len(c) for c in self.chunks.values()) / 1e6),
+                        muet_s=round(now - self.last_data, 1), echecs=self.fails,
+                        reessai_dans_s=round(max(0.0, self.retry_at - now), 1),
+                        attente_lecture=self.waiting is not None, tout_charge=done,
+                        diag_en_cours=self.diag_running,
+                        diag_verdict=self.diag[1] if self.diag else "", diag_remede=self.diag[2] if self.diag else "",
+                        diag_age_s=round(now - self.diag[0]) if self.diag else None)
 
     def _prune(self):
         """Ne garde que ce qui est proche des lectures de la dernière minute (index de fin de fichier compris)"""
@@ -181,12 +201,16 @@ class Film:
             try:
                 self._stream_from(target)
                 backoff = 1.0
+                self.fails = 0
             except Exception as e:
                 self.stats["erreurs"] += 1
+                self.fails += 1
                 if "timed out" in str(e).lower():
                     self.stats["relances_muettes"] += 1
                 self.log("films : connexion interrompue (%s), reprise dans %.0f s" % (str(e)[:80], backoff))
-                time.sleep(max(backoff, 15.0) if time.time() < self.slow_until else backoff)
+                wait = max(backoff, 15.0) if time.time() < self.slow_until else backoff
+                self.retry_at = time.time() + wait
+                time.sleep(wait)
                 # (attente courte : avec 30 s, une fois le serveur revenu, le film restait figé jusqu'à 30 s de plus,
                 #  vu le 29/11 à 22:10 ; le silence de 12 s espace déjà les essais)
                 backoff = min(5.0, backoff * 2)
@@ -221,6 +245,7 @@ class Film:
         r = self._open(start)
         with self.cond:
             self.stats["connexions"] += 1
+            self.fails = 0                   # (le serveur a répondu)
             if r.status == 206:
                 cr = r.headers.get("Content-Range", "")
                 if "/" in cr and cr.rsplit("/", 1)[1].isdigit():
@@ -274,7 +299,11 @@ class Film:
                     slow_since = slow_since or now
                 else:
                     slow_since = None
-                if slow_since and now - slow_since > 15 and now - self.stats["derniere_relance"] > CYCLE_MIN_INTERVAL:
+                since = now - self.stats["derniere_relance"]
+                urgent = (ahead_s < URGENT_AHEAD_S and rate < fr and now - opened > 10 and since > URGENT_MIN_INTERVAL)
+                if (slow_since and now - slow_since > 15 and since > CYCLE_MIN_INTERVAL) or urgent:
+                    if urgent:
+                        self.stats["relances_urgentes"] = self.stats.get("relances_urgentes", 0) + 1
                     self.stats["relances_critiques"] += 1
                     self.stats["derniere_relance"] = now
                     self.log("films : avance %.0f s, débit %.0f ko/s pour %.0f ko/s : nouvelle connexion" % (

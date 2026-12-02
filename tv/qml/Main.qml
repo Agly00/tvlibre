@@ -14,7 +14,7 @@ Window {
     // vidéo seule, sans recomposition ; flashs noirs et saccades vus avec l'interface transparente au-dessus)
     readonly property bool overlayNeeded: mode === "menu" || tracksOpen || bannerVisible || player.paused || remote.updateReady
                                           || noticeText !== "" || remote.standby || !player.playing
-                                          || volBox.opacity > 0 || toast !== ""
+                                          || volBox.opacity > 0 || toast !== "" || vodBusy
     // (les coupures en série du 29/11 venaient de l'affichage direct, désactivé depuis dans run.sh)
     // (retrait de l'interface désactivé : coupures irrégulières, deux fois le 29/11, même sans affichage direct)
     title: "TV Libre"
@@ -39,6 +39,10 @@ Window {
     property var liveList: []
     property int liveIndex: 0
     property bool bannerVisible: true
+    // Film, épisode, replay : image arrêtée sans pause demandée → état réel à l'écran (calculé par l'app)
+    readonly property bool vodBusy: mode === "vod" && !!player.vodState.show && !remote.standby
+    property int spinStep: 0
+    Timer { interval: 250; repeat: true; running: vodBusy; onTriggered: spinStep = (spinStep + 1) % 8 }
     // Fiche film : synopsis, Lire / Télécharger
     property var detailItem: null
     property var detailInfo: ({})
@@ -854,7 +858,7 @@ Window {
             anchors.horizontalCenter: parent.horizontalCenter
             width: 1700; height: 210; radius: 30
             color: "#e6141418"
-            Text { x: 40; y: 26; width: 1400; elide: Text.ElideRight; text: player.item.name || ""; color: fg; font.pixelSize: 34; font.weight: Font.Bold }
+            Text { x: 40; y: 26; width: 1080; elide: Text.ElideRight; text: player.item.name || ""; color: fg; font.pixelSize: 34; font.weight: Font.Bold }
             // langue et sous-titres en cours, et comment les changer
             Text {
                 x: 40; y: 150; width: parent.width - 80; elide: Text.ElideRight; font.pixelSize: 24; color: dim
@@ -868,6 +872,11 @@ Window {
                 }
             }
             Text { anchors.right: parent.right; anchors.rightMargin: 40; y: 30; text: player.paused ? "En pause" : ""; color: accent; font.pixelSize: 26; font.weight: Font.DemiBold }
+            // réserve chargée en avance (rouge sous 1 min : une coupure peut arriver)
+            Text {
+                anchors.right: parent.right; anchors.rightMargin: 40; y: player.paused ? 66 : 34
+                text: player.vodState.reserve || ""; color: player.vodState.low ? accent : dim; font.pixelSize: 22
+            }
             Item {
                 x: 40; y: 96; width: parent.width - 80; height: 40
                 Text { text: hms(player.position); color: dim; font.pixelSize: 24; anchors.verticalCenter: parent.verticalCenter }
@@ -948,6 +957,38 @@ Window {
         anchors.horizontalCenter: parent.horizontalCenter; anchors.bottom: parent.bottom; anchors.bottomMargin: 80
         width: noticeLabel.implicitWidth + 60; height: 70
         Text { id: noticeLabel; anchors.centerIn: parent; text: noticeText; color: "white"; font.pixelSize: 28 }
+    }
+
+    // ------------------------------------------------ état du film quand l'image s'arrête
+    Rectangle {
+        z: 940; visible: vodBusy && !tracksOpen
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.verticalCenter: parent.verticalCenter; anchors.verticalCenterOffset: -140
+        width: 1240; height: vodStateCol.height + 60; radius: 26
+        color: "#e6141418"
+        Column {
+            id: vodStateCol
+            anchors.centerIn: parent; width: parent.width - 80; spacing: 16
+            Row {
+                anchors.horizontalCenter: parent.horizontalCenter; spacing: 14
+                Repeater {
+                    model: 8
+                    Rectangle {
+                        width: 16; height: 16; radius: 8
+                        color: index === spinStep ? accent : (index === (spinStep + 7) % 8 ? "#a0ff453a" : "#40ffffff")
+                    }
+                }
+            }
+            Text {
+                width: parent.width; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap
+                text: player.vodState.title || ""; color: fg; font.pixelSize: 34; font.weight: Font.DemiBold
+            }
+            Text {
+                visible: text !== ""
+                width: parent.width; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap
+                text: player.vodState.detail || ""; color: dim; font.pixelSize: 22
+            }
+        }
     }
     Timer { id: noticeTimer; interval: 4000; onTriggered: noticeText = "" }
 

@@ -1532,6 +1532,7 @@ class Player(QObject):
     liveStuck = Signal(str)
     tracksChanged = Signal()
     wakeReady = Signal()
+    vodStateChanged = Signal()
     ended = Signal(str)
     mpvDied = Signal()
     qualityLow = Signal()
@@ -1553,10 +1554,14 @@ class Player(QObject):
         self._cur_url = None
         self._t_load = 0.0                      # début du chargement du flux en cours (direct)
         self._cycles = 0
+        self._tpos = None                       # position lue par mpv (None tant que l'image n'a pas démarré)
+        self._cache_wait = False                # mpv attend des données (paused-for-cache)
+        self._vod_state = {}
         self.liveStuck.connect(self._on_stuck)
         self.wakeReady.connect(self._finish_wake)
         if not demo:
             threading.Thread(target=self._live_watch, daemon=True).start()
+            threading.Thread(target=self._vod_watch, daemon=True).start()
             if DRM_VIDEO:
                 threading.Thread(target=self._hdmi_watch, daemon=True).start()
         if not demo:
@@ -1636,6 +1641,7 @@ class Player(QObject):
         self._item, self._playing, self._paused = it, True, False
         self.since = time.time()
         self._pos, self._dur = 0.0, 0.0
+        self._tpos, self._cache_wait = None, False
         start = 0.0
         if it["kind"] in ("movie", "episode"):
             w = WATCH.get(it["kind"] + ":" + it["id"])
@@ -1738,6 +1744,11 @@ class Player(QObject):
         @self.mpv.property_observer("time-pos")
         def _pos(_n, v):
             self._pos = v or 0.0
+            self._tpos = v
+
+        @self.mpv.property_observer("paused-for-cache")
+        def _cachew(_n, v):
+            self._cache_wait = bool(v)
 
         @self.mpv.property_observer("duration")
         def _dur(_n, v):
@@ -1834,6 +1845,7 @@ class Player(QObject):
             print("mpv s'arrête en boucle : l'app redémarre", flush=True)
             os._exit(1)
         pos, url, it = self._pos, self._cur_url, self._item
+        self._tpos, self._cache_wait, self._t_load = None, False, time.time()
         self._spawn_external()
         if self.window is not None and not DRM_VIDEO:  # cage met la nouvelle fenêtre au-dessus : on remonte l'interface
             self.window.hide()
@@ -1947,6 +1959,106 @@ class Player(QObject):
                 self._t_load = now + 30                  # (pas de second signal avant que le flux suivant ait sa chance)
                 last_val, last_move = None, now + 30
                 self.liveStuck.emit(why)
+
+    # Films, épisodes, replays : l'état réel affiché dès que l'image s'arrête sans pause demandée (bandeau d'état),
+    # et la réserve en avance dans la barre du film. Lu hors de l'interface, sans jamais interroger mpv (il peut
+    # être occupé) : position observée et état de l'intermédiaire (/ctl/snapshot, local).
+    VOD_SHOW_S, VOD_FROZEN_S, VOD_KICK_GAP = 2.5, 10, 45
+    DIAG_TEXT = {"vpn": "Tunnel VPN en panne · changement de serveur VPN",
+                 "route": "Réseau coupé · reconnexion",
+                 "fournisseur": "Serveur du fournisseur en difficulté · essais espacés",
+                 "compte": "Compte refusé par le fournisseur · essais espacés"}
+
+    def _vod_watch(self):
+        last_pos, last_move, last_kick = None, time.time(), 0.0
+        while True:
+            time.sleep(1)
+            try:
+                st, last_pos, last_move, last_kick = self._vod_step(last_pos, last_move, last_kick)
+            except Exception as e:
+                print("état du film :", e, flush=True)
+                st = {}
+            if st != self._vod_state:
+                self._vod_state = st
+                self.vodStateChanged.emit()
+
+    @staticmethod
+    def _dur_txt(s):
+        s = int(s)
+        if s < 120:
+            return "%d s" % (s // 5 * 5 if s >= 10 else s)
+        return "%d min" % (s // 60) if s < 3600 else "%d h %02d" % (s // 3600, s % 3600 // 60)
+
+    def _vod_step(self, last_pos, last_move, last_kick):
+        it = self._item
+        kind = it.get("kind") if it else None
+        if not (self._playing and kind in ("movie", "episode", "replay")) or getattr(self, "_asleep", False):
+            return {}, None, time.time(), last_kick
+        now = time.time()
+        pos = self._tpos
+        if pos != last_pos:
+            last_pos, last_move = pos, now
+        last_move = max(last_move, self._t_load)
+        started = pos is not None
+        idle = now - last_move
+        snap = _proxy_snapshot() if kind != "replay" else None
+        st = {"show": False, "title": "", "detail": "", "reserve": "", "low": False}
+        if snap:
+            ahead = snap.get("avance_s") or 0
+            if snap.get("tout_charge"):
+                st["reserve"] = "Réserve : film entièrement chargé"
+            else:
+                slow = (snap.get("debit_ko_s") or 0) < (snap.get("film_ko_s") or 0) and snap.get("connexion_ouverte")
+                st["reserve"] = "Réserve : %s d'avance%s" % (self._dur_txt(ahead), " · débit faible" if slow else "")
+                st["low"] = ahead < 60
+        frozen = not self._paused and ((not started and now - self._t_load > 1.5)
+                                       or (started and (self._cache_wait or idle >= self.VOD_SHOW_S)))
+        if not frozen:
+            return st, last_pos, last_move, last_kick
+        st["show"] = True
+        what = {"movie": "du film", "episode": "de l'épisode", "replay": "du replay"}[kind]
+        if snap is None:
+            st["title"] = ("Ouverture %s…" % what) if not started else "Chargement…"
+            if kind != "replay":
+                st["detail"] = "intermédiaire des films en cours de relance"
+            return st, last_pos, last_move, last_kick
+        ahead, muet = snap.get("avance_s") or 0, snap.get("muet_s") or 0
+        rate, need = snap.get("debit_ko_s") or 0, snap.get("film_ko_s") or 0
+        st["detail"] = "réserve %s · reçu %d ko/s pour %d ko/s nécessaires · connexion %s" % (
+            self._dur_txt(ahead), rate, need, "ouverte" if snap.get("connexion_ouverte") else "fermée")
+        verdict, age = snap.get("diag_verdict"), snap.get("diag_age_s")
+        if snap.get("diag_en_cours"):
+            st["title"] = "Serveur muet depuis %d s · diagnostic VPN / fournisseur en cours" % muet
+        elif verdict and age is not None and age < 120 and muet > 5:
+            st["title"] = self.DIAG_TEXT.get(verdict, "Panne : %s" % verdict)
+        elif (snap.get("reessai_dans_s") or 0) > 0:
+            st["title"] = "Connexion interrompue · nouvel essai dans %d s (essai %d)" % (
+                max(1, round(snap["reessai_dans_s"])), (snap.get("echecs") or 0) + 1)
+        elif muet >= 4 and snap.get("connexion_ouverte"):
+            st["title"] = "Serveur muet depuis %d s · relance automatique à 12 s" % muet
+        elif started and ahead >= 20 and not self._cache_wait and idle >= self.VOD_FROZEN_S:
+            # réserve pleine mais image arrêtée : c'est le lecteur, pas le réseau → relancé à la même position
+            st["title"] = "Lecteur bloqué · relance à la même position"
+            st["detail"] = "réserve %s, image arrêtée depuis %d s" % (self._dur_txt(ahead), idle)
+            if self.external and self.mpv and now - last_kick > self.VOD_KICK_GAP:
+                last_kick = now
+                PROBE.event("film : lecteur bloqué, relancé", pos=round(self._pos, 1), avance=ahead)
+                print("film : image arrêtée %d s avec %d s de réserve : mpv relancé" % (idle, ahead), flush=True)
+                try:
+                    self.mpv.proc.terminate()          # → _respawn : reprise 2 s avant
+                except Exception:
+                    pass
+        elif not started:
+            st["title"] = "Ouverture %s…" % what
+        elif not snap.get("connexion_ouverte") and ahead < 5:
+            st["title"] = "Connexion au serveur…"
+        else:
+            st["title"] = "Chargement…" if rate >= need or ahead >= 20 else "Chargement · débit du serveur insuffisant"
+        return st, last_pos, last_move, last_kick
+
+    @Property("QVariantMap", notify=vodStateChanged)
+    def vodState(self):
+        return self._vod_state
 
     def _on_stuck(self, why):
         it = self._item
