@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import http.client, urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.24.10"
+VERSION = "1.24.11"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -2503,6 +2503,129 @@ class Recorder:
 RECORDER = Recorder()
 
 
+# ---------------------------------------------------------------- survie : journal gardé, chien de garde, réseau
+
+def _write_if_changed(path, text):
+    try:
+        if open(path).read() == text:
+            return False
+    except OSError:
+        pass
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(text)
+    return True
+
+
+def survival_setup():
+    """Le 02/12 à 20:29 le Raspberry entier a cessé de répondre (relais compris) et le journal, gardé en mémoire
+    seulement, a disparu au redémarrage forcé : plus aucune preuve. Désormais :
+      - journal gardé sur la carte (80 Mo au plus), lisible après un redémarrage (action journal_precedent) ;
+      - chien de garde matériel : si le système se fige, le Raspberry redémarre seul en 15 s ;
+      - Wi-Fi sans économie d'énergie (cause connue de décrochages de la puce Wi-Fi du Raspberry)."""
+    try:
+        os.makedirs("/var/log/journal", exist_ok=True)
+        if _write_if_changed("/etc/systemd/journald.conf.d/tvlibre.conf",
+                             "[Journal]\nStorage=persistent\nSystemMaxUse=80M\n"):
+            sh(["systemctl", "restart", "systemd-journald"], timeout=20)
+            log("survie : journal gardé sur la carte")
+        if _write_if_changed("/etc/systemd/system.conf.d/tvlibre-watchdog.conf",
+                             "[Manager]\nRuntimeWatchdogSec=15s\nRebootWatchdogSec=2min\n"):
+            sh(["systemctl", "daemon-reexec"], timeout=30)
+            log("survie : chien de garde matériel actif (redémarrage seul si le système se fige)")
+    except Exception as e:
+        log("survie : réglage impossible :", e)
+    sh(["iw", "dev", "wlan0", "set", "power_save", "off"])
+
+
+NET_LOG = "/var/lib/tvlibre/reseau.log"
+
+
+def _net_note(msg):
+    log("réseau :", msg)
+    try:
+        with open(NET_LOG, "a") as f:
+            f.write(time.strftime("%d/%m %H:%M:%S ") + msg + "\n")
+        if os.path.getsize(NET_LOG) > 400_000:
+            os.replace(NET_LOG, NET_LOG + ".1")
+    except OSError:
+        pass
+
+
+def net_guard_loop():
+    """Gardien du réseau de la maison : la box (passerelle du Wi-Fi) est jointe toutes les 5 s. Sans réponse :
+    20 s → Wi-Fi reconnecté ; 60 s → puce Wi-Fi relancée (pilote rechargé) ; 3 min → Raspberry redémarré (au plus une
+    fois par heure, la box elle-même peut être en panne). Chaque étape est notée avec l'état du Wi-Fi et les messages
+    du noyau, dans un fichier qui survit au redémarrage."""
+    time.sleep(60)
+    down_since, step, last_beat, armed = None, 0, 0.0, False
+    while True:
+        time.sleep(5)
+        try:
+            routes = sh(["ip", "-4", "route", "show", "table", "main"])
+            if re.search(r"default via \S+ dev eth\d", routes):
+                down_since, step = None, 0                    # (Raspberry branché par câble : pas de Wi-Fi à garder)
+                continue
+            gw = re.search(r"default via (\S+) dev wlan0", routes)
+            gw = gw.group(1) if gw else None
+            ok = bool(gw) and subprocess.run(["ping", "-c", "1", "-W", "2", "-I", "wlan0", gw],
+                                             capture_output=True, timeout=5).returncode == 0
+        except Exception:
+            ok = False
+        now = time.time()
+        if now - last_beat > 300:
+            last_beat = now
+            link = sh(["iw", "dev", "wlan0", "link"]).replace("\n", " ")
+            sig = re.search(r"signal: (-?\d+)", link)
+            log("battement : box %s · Wi-Fi %s · charge %s" % ("ok" if ok else "injoignable",
+                (sig.group(1) + " dBm") if sig else "non connecté", open("/proc/loadavg").read().split()[0]))
+        if ok and not armed:
+            armed = True                       # (la box a répondu au moins une fois : le test est fiable ici)
+            log("réseau : gardien actif (box %s)" % gw)
+        if not armed:
+            continue                           # (ping bloqué par le pare-feu du VPN ? on n'agit jamais à l'aveugle)
+        if ok:
+            if down_since:
+                _net_note("box de nouveau jointe après %.0f s (étape %d)" % (now - down_since, step))
+            down_since, step = None, 0
+            continue
+        if down_since is None:
+            down_since = now
+            continue
+        lost = now - down_since
+        detail = "passerelle %s · %s · noyau : %s" % (gw, sh(["iw", "dev", "wlan0", "link"]).replace("\n", " ")[:160],
+                                                       " | ".join(sh(["dmesg"]).splitlines()[-6:])[:600])
+        if step == 0 and lost >= 20:
+            step = 1
+            _net_note("box injoignable depuis %.0f s : Wi-Fi reconnecté · %s" % (lost, detail))
+            if shutil.which("nmcli"):
+                sh(["nmcli", "device", "reconnect", "wlan0"], timeout=40)
+            else:
+                sh(["ip", "link", "set", "wlan0", "down"]); time.sleep(2); sh(["ip", "link", "set", "wlan0", "up"])
+            sh(["iw", "dev", "wlan0", "set", "power_save", "off"])
+        elif step == 1 and lost >= 60:
+            step = 2
+            _net_note("toujours injoignable (%.0f s) : puce Wi-Fi relancée · %s" % (lost, detail))
+            sh(["modprobe", "-r", "brcmfmac"], timeout=20)
+            time.sleep(3)
+            sh(["modprobe", "brcmfmac"], timeout=20)
+            time.sleep(10)
+            sh(["iw", "dev", "wlan0", "set", "power_save", "off"])
+        elif step == 2 and lost >= 180:
+            step = 3
+            try:
+                last = os.path.getmtime("/var/lib/tvlibre/reseau-reboot")
+            except OSError:
+                last = 0
+            if now - last > 3600:
+                _net_note("toujours injoignable (%.0f s) : redémarrage du Raspberry · %s" % (lost, detail))
+                open("/var/lib/tvlibre/reseau-reboot", "w").close()
+                sh(["sync"])
+                sh(["systemctl", "reboot"], timeout=30)
+            else:
+                _net_note("toujours injoignable (%.0f s), déjà redémarré il y a moins d'une heure : la box ?" % lost)
+
+
 def free_account(keep_pid=0, hosts=()):
     """Refus « compte déjà utilisé » (HTTP 458) pendant un film : tout ce qui, sur le Raspberry, tient une connexion au
     fournisseur est fermé (ancien intermédiaire des films resté ouvert, enregistrement mis en pause), pour que le
@@ -3395,6 +3518,18 @@ class DiagMailbox:
                        "--no-pager"], timeout=60)[-30000:]
         if a == "dmesg":
             return sh(["dmesg", "-T"], timeout=30)[-20000:]
+        if a == "journal_precedent":
+            # ce qui s'est passé avant le dernier redémarrage (noyau, relais, app télé) et le carnet du réseau
+            n = str(min(800, int(arg or 200)))
+            out = ["--- démarrages ---", sh(["journalctl", "--list-boots", "--no-pager"], timeout=20)[-1500:]]
+            for title, extra in (("noyau", ["-k"]), ("relais", ["-u", "tvlibre-relay"]), ("app télé", ["-u", "tvlibre-tv"])):
+                out += ["--- %s (démarrage précédent, fin) ---" % title,
+                        sh(["journalctl", "-b", "-1", "-n", n, "--no-pager", "-o", "short-iso"] + extra, timeout=60)]
+            try:
+                out += ["--- carnet du réseau ---", open(NET_LOG).read()[-6000:]]
+            except OSError:
+                out += ["--- carnet du réseau : vide ---"]
+            return _mask("\n".join(out))[-60000:]
         if a == "etat":
             return sh(["curl", "-s", "-m", "5", "http://127.0.0.1:8091/state"], timeout=10)
         if a == "sonde":
@@ -5165,6 +5300,8 @@ def main():
     threading.Thread(target=logo_watch_loop, daemon=True).start()
     threading.Thread(target=cec_listen_loop, daemon=True).start()
     threading.Thread(target=direct_bypass_loop, daemon=True).start()
+    threading.Thread(target=survival_setup, daemon=True).start()
+    threading.Thread(target=net_guard_loop, daemon=True).start()
     # Journaux gardés d'un démarrage à l'autre : après un plantage du Pi, on voit ce qui l'a précédé
     if not os.path.isdir("/var/log/journal"):
         try:

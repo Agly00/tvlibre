@@ -266,6 +266,12 @@ class Film:
         raise IOError("trop de redirections")
 
     def _stream_from(self, start):
+        # au plus une ouverture de connexion par seconde et demie (sauts en rafale : le Wi-Fi du Raspberry et le
+        # fournisseur supportent mal une série de connexions ouvertes coup sur coup)
+        gap = time.time() - getattr(self, "_last_open", 0.0)
+        if gap < 1.5:
+            time.sleep(1.5 - gap)
+        self._last_open = time.time()
         r = self._open(start)
         with self.cond:
             self.stats["connexions"] += 1

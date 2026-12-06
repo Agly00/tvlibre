@@ -2002,9 +2002,10 @@ class Player(QObject):
         started = pos is not None
         idle = now - last_move
         snap = _proxy_snapshot() if kind != "replay" else None
-        st = {"show": False, "title": "", "detail": "", "reserve": "", "low": False}
+        st = {"show": False, "title": "", "detail": "", "reserve": "", "low": False, "ahead": 0}
         if snap:
             ahead = snap.get("avance_s") or 0
+            st["ahead"] = int(ahead // 5 * 5)
             if snap.get("tout_charge"):
                 st["reserve"] = "Réserve : film entièrement chargé"
             else:
@@ -2244,6 +2245,19 @@ class Player(QObject):
         else:
             self._paused = not self._paused
         self.changed.emit()
+
+    @Slot(float)
+    def seekTo(self, s):
+        """Saut à une position absolue (curseur d'avance rapide, curseur du téléphone) : un seul saut, donc une seule
+        nouvelle connexion au fournisseur quand on sort de la réserve"""
+        s = max(0.0, float(s))
+        if self._dur > 0:
+            s = min(s, self._dur - 3)
+        PROBE.event("saut", vers=round(s, 1), depuis=round(self._pos, 1))
+        if self.mpv:
+            self.mpv.send(["seek", s, "absolute+keyframes"])
+        self._pos = s
+        self.tick.emit()
 
     @Slot(float)
     def seekBy(self, s):
@@ -2607,9 +2621,17 @@ def serve_remote(remote, player, port=8091):
                     print("touche %s pendant la lecture (téléphone)" % q["k"], flush=True)
                 remote.key.emit(q["k"])
                 return self.reply(200, {"ok": True})
+            if u.path == "/seek" and q.get("to"):
+                try:
+                    player.seekTo(float(q["to"]))
+                except ValueError:
+                    return self.reply(400, {"error": "position"})
+                return self.reply(200, {"ok": True})
             if u.path == "/state":
                 it = player._item or {}
                 return self.reply(200, {"playing": player._playing, "name": it.get("name"), "kind": it.get("kind"),
+                                        "pos": round(player._pos, 1), "dur": round(player._dur, 1),
+                                        "paused": player._paused, "ahead": (player._vod_state or {}).get("ahead", 0),
                                         "since": getattr(player, "since", 0), "standby": remote.standby,
                                         "awake_since": remote.awake_since, "version": remote.version,
                                         "mise_a_jour_prete": remote._disk_version() not in ("", remote.version),

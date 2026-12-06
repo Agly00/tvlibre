@@ -225,9 +225,10 @@ Window {
             else if (k === "back" || k === "left" || k === "right") tracksOpen = false
             return
         }
-        if (k === "left") { player.seekBy(-10); showBanner() }
-        else if (k === "right") { player.seekBy(30); showBanner() }
-        else if (k === "ok" || k === "play") { player.togglePause(); showBanner() }
+        if (k === "left" || k === "right") { scrubKey(k === "right" ? 1 : -1); return }
+        if (scrubbing && (k === "ok" || k === "play")) { commitScrub(); return }
+        if (scrubbing && k === "back") { scrubbing = false; scrubTimer.stop(); showBanner(); return }
+        if (k === "ok" || k === "play") { player.togglePause(); showBanner() }
         else if (k === "down") { trackIndex = 0; tracksOpen = true }
         else if (k === "up") showBanner()
         else if (k === "back" || k === "menu") {
@@ -363,6 +364,30 @@ Window {
     function hm(ts) { var d = new Date(ts * 1000); return (d.getHours() < 10 ? "0" : "") + d.getHours() + ":" + (d.getMinutes() < 10 ? "0" : "") + d.getMinutes() }
 
     function showBanner() { bannerVisible = true; bannerTimer.restart() }
+    // Avance rapide : ◀▶ déplacent un curseur sur la barre sans toucher à la lecture. Appui simple : 10 s ; touche
+    // maintenue (ou appuis enchaînés à moins de 0,4 s) : 30 s par pas. Le saut part une seule fois, sur OK ou 1,5 s
+    // après le dernier appui (une seule reconnexion au lieu d'une par appui). Retour annule.
+    property bool scrubbing: false
+    property real scrubPos: 0
+    property double scrubLastKey: 0
+    property double scrubLastStep: 0
+    function scrubKey(dir) {
+        var now = Date.now()
+        if (!scrubbing) { scrubbing = true; scrubPos = player.position }
+        var held = now - scrubLastKey < 400
+        scrubLastKey = now
+        if (held && now - scrubLastStep < 200) { scrubTimer.restart(); return }   // (répétition rapide de la touche)
+        scrubLastStep = now
+        var maxPos = player.duration > 0 ? player.duration - 5 : scrubPos + 3600
+        scrubPos = Math.max(0, Math.min(maxPos, scrubPos + dir * (held ? 30 : 10)))
+        scrubTimer.restart(); showBanner()
+    }
+    function commitScrub() {
+        if (!scrubbing) return
+        scrubbing = false; scrubTimer.stop()
+        player.seekTo(scrubPos); showBanner()
+    }
+    Timer { id: scrubTimer; interval: 1500; onTriggered: commitScrub() }
     Timer { id: bannerTimer; interval: 5000; onTriggered: bannerVisible = false }
 
     function hms(s) {
@@ -858,11 +883,12 @@ Window {
             anchors.horizontalCenter: parent.horizontalCenter
             width: 1700; height: 210; radius: 30
             color: "#e6141418"
-            Text { x: 40; y: 26; width: 1080; elide: Text.ElideRight; text: player.item.name || ""; color: fg; font.pixelSize: 34; font.weight: Font.Bold }
+            Text { visible: !scrubbing; x: 40; y: 26; width: 1080; elide: Text.ElideRight; text: player.item.name || ""; color: fg; font.pixelSize: 34; font.weight: Font.Bold }
             // langue et sous-titres en cours, et comment les changer
             Text {
                 x: 40; y: 150; width: parent.width - 80; elide: Text.ElideRight; font.pixelSize: 24; color: dim
                 text: {
+                    if (scrubbing) return "◀ ▶  déplacer (maintenir : 30 s par pas)     OK  aller ici     Retour  annuler"
                     var t = player.tracks, a = "", sub = "désactivés"
                     for (var i = 0; i < t.length; i++) {
                         if (t[i].selected && t[i].type === "audio") a = t[i].label
@@ -881,8 +907,28 @@ Window {
                 x: 40; y: 96; width: parent.width - 80; height: 40
                 Text { text: hms(player.position); color: dim; font.pixelSize: 24; anchors.verticalCenter: parent.verticalCenter }
                 Rectangle {
+                    id: vodBar
                     x: 110; width: parent.width - 220; height: 10; radius: 5; color: line; anchors.verticalCenter: parent.verticalCenter
-                    Rectangle { height: parent.height; radius: 5; color: accent; width: parent.width * (player.duration > 0 ? player.position / player.duration : 0) }
+                    function at(t) { return player.duration > 0 ? width * Math.max(0, Math.min(1, t / player.duration)) : 0 }
+                    // partie déjà chargée (saut instantané dedans)
+                    Rectangle {
+                        x: vodBar.at(player.position); height: parent.height; radius: 5; color: "#70ffffff"
+                        width: Math.max(0, vodBar.at(player.position + (player.vodState.ahead || 0)) - x)
+                    }
+                    Rectangle { height: parent.height; radius: 5; color: accent; width: vodBar.at(player.position) }
+                    // curseur d'avance rapide et heure visée
+                    Rectangle {
+                        visible: scrubbing; width: 6; height: 34; radius: 3; color: "white"
+                        x: vodBar.at(scrubPos) - 3; anchors.verticalCenter: parent.verticalCenter
+                        Rectangle {
+                            anchors.bottom: parent.top; anchors.bottomMargin: 8; anchors.horizontalCenter: parent.horizontalCenter
+                            width: scrubLabel.implicitWidth + 28; height: 44; radius: 10; color: "white"
+                            Text {
+                                id: scrubLabel; anchors.centerIn: parent; color: "#111"; font.pixelSize: 26; font.weight: Font.DemiBold
+                                text: hms(scrubPos) + "   " + (scrubPos >= player.position ? "+" : "−") + hms(Math.abs(scrubPos - player.position))
+                            }
+                        }
+                    }
                 }
                 Text { text: hms(player.duration); color: dim; font.pixelSize: 24; anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter }
             }
