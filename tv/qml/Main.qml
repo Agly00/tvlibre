@@ -1069,12 +1069,13 @@ Window {
     // Mise à jour prête (le relais ne relance jamais l'app pendant une lecture)
     Rectangle {
         z: 990; visible: remote.updateReady && !remote.standby
-        anchors.centerIn: parent; width: 1000; height: 300; radius: 24
+        anchors.centerIn: parent; width: 1100; height: 360; radius: 24
         color: "#f0202028"; border.color: accent; border.width: 3
         Column {
             anchors.centerIn: parent; spacing: 22
             Text { anchors.horizontalCenter: parent.horizontalCenter; text: "Mise à jour prête"; color: fg; font.pixelSize: 44; font.weight: Font.Bold }
-            Text { anchors.horizontalCenter: parent.horizontalCenter; text: "OK : installer maintenant (l'image revient en 10 secondes)"; color: fg; font.pixelSize: 28 }
+            Text { anchors.horizontalCenter: parent.horizontalCenter; text: "Pour installer : touche le grand pavé de la télécommande du téléphone"; color: fg; font.pixelSize: 28 }
+            Text { anchors.horizontalCenter: parent.horizontalCenter; text: "(ou Lecture ⏯) · l'image revient en 10 secondes"; color: dim; font.pixelSize: 24 }
             Text { anchors.horizontalCenter: parent.horizontalCenter; text: "Retour : plus tard"; color: dim; font.pixelSize: 28 }
         }
     }
