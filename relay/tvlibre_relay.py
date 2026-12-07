@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import http.client, urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.24.14"
+VERSION = "1.24.15"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -2656,6 +2656,20 @@ def net_guard_loop():
                 _net_note("toujours injoignable (%.0f s), déjà redémarré il y a moins d'une heure : la box ?" % lost)
 
 
+def account_status():
+    """Ce que le fournisseur compte lui-même pour le compte : connexions actives et maximum autorisé"""
+    try:
+        cfg = json.load(open("/etc/tvlibre/tv.json"))
+        q = urllib.parse.urlencode({"username": cfg["username"], "password": cfg["password"]})
+        req = urllib.request.Request(cfg["server"].rstrip("/") + "/player_api.php?" + q,
+                                     headers={"User-Agent": "VLC/3.0.21 LibVLC/3.0.21"})
+        ui = json.loads(urllib.request.urlopen(req, timeout=10).read()).get("user_info") or {}
+        return {"actives": int(ui.get("active_cons") or 0), "max": int(ui.get("max_connections") or 1),
+                "statut": ui.get("status") or ""}
+    except Exception as e:
+        return {"erreur": _mask(str(e))[:80]}
+
+
 def free_account(keep_pid=0, hosts=()):
     """Refus « compte déjà utilisé » (HTTP 458) pendant un film : tout ce qui, sur le Raspberry, tient une connexion au
     fournisseur est fermé (ancien intermédiaire des films resté ouvert, enregistrement mis en pause), pour que le
@@ -2714,11 +2728,18 @@ def free_account(keep_pid=0, hosts=()):
                     kinds = sorted({d["kind"] for d in SESSIONS.describe() if d["kind"] not in ("local", "idle")})
                     left.append("lecture par le relais (téléphone ou enregistrement du direct : %s)" % ", ".join(kinds or ["?"]))
             else:
-                left.append(cmd.split(" ")[0].rsplit("/", 1)[-1] or "processus %d" % pid)
+                # nom parlant : pour un script, le nom du script (« python » seul ne disait rien, 07/12)
+                parts = [x for x in cmd.split(" ") if x]
+                script = next((x.rsplit("/", 1)[-1] for x in parts[1:] if x.endswith(".py")), None)
+                name = script or (parts[0].rsplit("/", 1)[-1] if parts else "") or "processus %d" % pid
+                if name == "tvlibre_tv.py":
+                    continue                       # (demande d'infos de l'app : le fournisseur ne la compte pas)
+                left.append(name)
         if not [p for p in pids if p != keep_pid and p not in (os.getpid(),)] and not left:
             break
         time.sleep(2)
-    res = {"hotes": len(ips), "fermees": sorted(set(closed)), "restantes": sorted(set(left))}
+    res = {"hotes": len(ips), "fermees": sorted(set(closed)), "restantes": sorted(set(left)),
+           "fournisseur": account_status()}
     log("compte occupé (458) : vérification", json.dumps(res, ensure_ascii=False))
     return res
 
@@ -4966,6 +4987,10 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == "/busy":
                 Sessions.remote_busy_until = time.time() + 90
                 return self.js({"ok": True})
+            if u.path == "/compte/etat":
+                if self.client_address[0] != "127.0.0.1":
+                    return self.js({"error": "local seulement"}, 403)
+                return self.js(account_status())
             if u.path == "/compte/liberer":
                 if self.client_address[0] != "127.0.0.1":
                     return self.js({"error": "local seulement"}, 403)

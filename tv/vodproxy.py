@@ -46,8 +46,9 @@ RELAY = "http://127.0.0.1:8090"
 
 
 class Film:
-    def __init__(self, url, ua, log):
+    def __init__(self, url, ua, log, delay=0.0):
         self.url, self.ua, self.log = url, ua, log
+        self.start_delay = delay             # (laisse au lecteur le temps de fermer la chaîne d'avant : une seule connexion)
         self.token = uuid.uuid4().hex[:12]
         self.chunks = {}                     # index -> bytearray (plein ou en cours)
         self.total = None
@@ -69,11 +70,31 @@ class Film:
         self.hosts = set()                   # serveurs contactés (redirections comprises)
         self.refus = 0                       # refus « compte déjà utilisé » (HTTP 458) d'affilée
         self.compte = None                   # (heure, vérification du relais)
+        self.compte_etat = None              # ce que le fournisseur compte (actives, max, depuis)
         self.retry_at = 0.0                  # prochain essai prévu
         self.diag_running = False
         self.diag = None                     # (heure, verdict, remède)
         threading.Thread(target=self._fetch_loop, daemon=True).start()
         threading.Thread(target=self._outage_watch, daemon=True).start()
+
+    def _account_state(self):
+        try:
+            return json.loads(urllib.request.urlopen(RELAY + "/compte/etat", timeout=12).read())
+        except Exception as e:
+            return {"erreur": str(e)[:60]}
+
+    def _wait_account_free(self, limit=180):
+        t0 = time.time()
+        while not self.closed and time.time() - t0 < limit:
+            st = self._account_state()
+            self.compte_etat = dict(st, depuis=round(time.time() - t0))
+            act, mx = st.get("actives"), st.get("max")
+            if isinstance(act, int) and isinstance(mx, int) and act < mx:
+                self.log("films : le fournisseur compte %d connexion(s) sur %d, place libre : reconnexion" % (act, mx))
+                return
+            self.retry_at = time.time() + 5
+            time.sleep(5)
+        self.log("films : place toujours prise après %d s, nouvel essai quand même" % (time.time() - t0))
 
     def _free_account(self):
         try:
@@ -163,6 +184,7 @@ class Film:
                         attente_lecture=self.waiting is not None, tout_charge=done,
                         diag_en_cours=self.diag_running, derniere_erreur=self.last_error if self.fails else "",
                         refus_458=self.refus, compte=self.compte[1] if self.compte and self.refus else None,
+                        compte_etat=self.compte_etat if self.refus else None,
                         diag_verdict=self.diag[1] if self.diag else "", diag_remede=self.diag[2] if self.diag else "",
                         diag_age_s=round(now - self.diag[0]) if self.diag else None)
 
@@ -203,6 +225,8 @@ class Film:
 
     def _fetch_loop(self):
         backoff = 1.0
+        if self.start_delay:
+            time.sleep(self.start_delay)
         while not self.closed:
             with self.cond:
                 target = self._target()
@@ -229,7 +253,12 @@ class Film:
                     # quelques dizaines de secondes ; des essais rapprochés la prolongent)
                     self.refus += 1
                     self.compte = (time.time(), self._free_account())
-                    backoff = max(backoff, (15.0, 30.0, 60.0)[min(self.refus, 3) - 1])
+                    # Le fournisseur dit lui-même combien de connexions il compte (active_cons / max_connections) :
+                    # on attend qu'il libère la place, puis on reconnecte aussitôt, sans essais à l'aveugle
+                    self._wait_account_free()
+                    backoff = 1.0
+                    self.retry_at = 0.0
+                    continue
                 if "timed out" in str(e).lower():
                     self.stats["relances_muettes"] += 1
                 self.log("films : connexion interrompue (%s), reprise dans %.0f s" % (str(e)[:80], backoff))
@@ -404,6 +433,19 @@ class Film:
             self.closed = True
             self.chunks.clear()
             self.cond.notify_all()
+        # connexion au serveur fermée tout de suite (avant : à la lecture suivante, voire au ramasse-miettes),
+        # pour que le fournisseur la voie finie avant la prochaine lecture
+        for sk in [getattr(self, "_sock", None)] + list(getattr(self, "_stale", [])):
+            if sk is None:
+                continue
+            try:
+                sk.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sk.close()
+            except OSError:
+                pass
 
 
 class _Handler(http.server.BaseHTTPRequestHandler):
@@ -423,7 +465,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         u = urllib.parse.urlsplit(self.path)
         q = dict(urllib.parse.parse_qsl(u.query))
         if u.path == "/ctl/open":
-            body = PROXY.open(q.get("url", ""), q.get("ua", ""), q.get("ext", "mkv"))
+            body = PROXY.open(q.get("url", ""), q.get("ua", ""), q.get("ext", "mkv"), float(q.get("delay") or 0))
         elif u.path == "/ctl/close":
             PROXY.close()
             body = "ok"
@@ -507,10 +549,10 @@ class VodProxy:
             self._srv = _Server(("127.0.0.1", PORT), _Handler)
             threading.Thread(target=self._srv.serve_forever, daemon=True).start()
 
-    def open(self, url, ua, ext="mkv"):
+    def open(self, url, ua, ext="mkv", delay=0.0):
         """Adresse locale à donner à mpv ; la lecture précédente est fermée (une seule connexion au serveur)"""
         self.close()
-        f = Film(url, ua, self.log)
+        f = Film(url, ua, self.log, delay)
         self.films[f.token] = f
         self.current = f
         return "http://127.0.0.1:%d/v/%s.%s" % (PORT, f.token, ext or "mkv")
@@ -562,9 +604,9 @@ class ProxyClient:
         for line in proc.stdout:
             self.log(line.rstrip())
 
-    def open(self, url, ua, ext="mkv"):
+    def open(self, url, ua, ext="mkv", delay=0.0):
         self.start(self.log)
-        q = urllib.parse.urlencode({"url": url, "ua": ua, "ext": ext or "mkv"})
+        q = urllib.parse.urlencode({"url": url, "ua": ua, "ext": ext or "mkv", "delay": delay})
         return self._get("/ctl/open?" + q, 10)
 
     def close(self):

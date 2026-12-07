@@ -1742,6 +1742,8 @@ class Player(QObject):
     @Slot("QVariantMap")
     def play(self, it):
         it = dict(it)
+        prev = (self._item or {}).get("kind") if self._playing else None
+        self._acct_wait = False
         self._item, self._playing, self._paused = it, True, False
         self.since = time.time()
         self._pos, self._dur = 0.0, 0.0
@@ -1762,7 +1764,13 @@ class Player(QObject):
             from vodproxy import CLIENT as PROXY
             PROXY.start(log=lambda *a: print(*a, flush=True))
             ext = (url.rsplit(".", 1)[-1] if "." in url.rsplit("/", 1)[-1] else "mkv")[:5]
-            url = PROXY.open(url, UA, ext)
+            # Une seule connexion au fournisseur : la chaîne en cours est arrêtée d'abord, et l'intermédiaire attend
+            # 1 s avant d'ouvrir le film (avant, le film s'ouvrait pendant que la chaîne tenait encore la place : 458)
+            delay = 0.0
+            if prev in ("live", "replay") and self.mpv:
+                self.mpv.send(["stop"])
+                delay = 1.0
+            url = PROXY.open(url, UA, ext, delay)
         else:
             try:
                 from vodproxy import CLIENT as PROXY
@@ -1771,7 +1779,18 @@ class Player(QObject):
                 pass
         self._cur_url, self._recon = url, []
         self._t_load, self._cycles = time.time(), 0
-        if url and self.mpv:
+        if url and self.mpv and prev in ("movie", "episode") and it["kind"] in ("live", "replay"):
+            # du film à la chaîne : l'intermédiaire ferme la connexion du film, la chaîne part 1,2 s après
+            self.mpv.send(["stop"])
+            def go(it=it, url=url):
+                if self._item is it and self._playing and self.mpv:
+                    self._lavf(it)
+                    self._t_load = time.time()
+                    self.mpv.play(url)
+                    self.mpv.pause = False
+            QTimer.singleShot(1200, go)
+            self._t_load = time.time() + 1.2
+        elif url and self.mpv:
             self._lavf(it)
             self.mpv.play(url) if not start else self.mpv.loadfile(url, start="%.1f" % start)
             self.mpv.pause = False
@@ -2080,9 +2099,45 @@ class Player(QObject):
                 last_val, last_move = None, now + 30
                 self.liveStuck.emit(why)
 
+    def _live_account_wait(self, it):
+        t0 = time.time()
+        self._acct_info = {"depuis": 0}
+        try:
+            r = json.loads(urllib.request.urlopen(RELAY + "/compte/liberer", timeout=25).read())
+            self._acct_info["fermees"] = r.get("fermees") or []
+            self._acct_info["restantes"] = r.get("restantes") or []
+        except Exception:
+            pass
+        while self._item is it and self._playing and time.time() - t0 < 180:
+            try:
+                st = json.loads(urllib.request.urlopen(RELAY + "/compte/etat", timeout=12).read())
+            except Exception as e:
+                st = {"erreur": str(e)[:60]}
+            self._acct_info.update(st, depuis=round(time.time() - t0))
+            if isinstance(st.get("actives"), int) and isinstance(st.get("max"), int) and st["actives"] < st["max"]:
+                break
+            time.sleep(5)
+        if self._item is it and self._playing and self.mpv and self._cur_url:
+            print("direct : place libre chez le fournisseur après %d s, reprise" % (time.time() - t0), flush=True)
+            MPV_ERR[:] = ["", 0.0]
+            self._t_load = time.time()
+            self.mpv.play(self._cur_url)
+        self._acct_wait = False
+
     def _live_state(self, it, started, idle, now):
         """Direct : bandeau d'état comme pour les films dès que l'image manque (recherche du signal, image arrêtée),
         avec le flux essayé, sa source et la cause réseau vue par mpv"""
+        if getattr(self, "_acct_wait", False):
+            a = getattr(self, "_acct_info", {}) or {}
+            if isinstance(a.get("actives"), int):
+                d = "le fournisseur compte %d connexion(s) sur %d · vérifié toutes les 5 s depuis %d s" % (
+                    a["actives"], a.get("max", 1), a.get("depuis", 0))
+            else:
+                d = "vérification auprès du fournisseur"
+            if a.get("restantes"):
+                d += " · encore ouvert sur le Raspberry : " + ", ".join(a["restantes"])
+            return {"show": True, "title": "Le fournisseur refuse : compte déjà utilisé · reprise dès que la place est libre",
+                    "detail": d + " · Retour pour revenir au menu", "reserve": "", "low": False, "ahead": 0}
         since_load = now - self._t_load
         frozen = (not started and since_load > 1.5) or (started and idle >= 2.5)
         if not frozen or self._paused or since_load < 0:
@@ -2191,7 +2246,12 @@ class Player(QObject):
                     + " · le fournisseur garde une ancienne session (coupure du Wi-Fi) ou un autre appareil lit · libérée en général en quelques minutes"
             else:
                 d = "vérification des connexions en cours"
-            st["detail"] = d + " · refus %d · Retour pour revenir au menu" % (snap.get("refus_458") or 1)
+            ce = snap.get("compte_etat") or {}
+            if isinstance(ce.get("actives"), int):
+                st["title"] = "Le fournisseur refuse : compte déjà utilisé · reprise dès que la place est libre"
+                d = "le fournisseur compte %d connexion(s) sur %d · vérifié toutes les 5 s depuis %d s · %s" % (
+                    ce["actives"], ce.get("max", 1), ce.get("depuis", 0), d)
+            st["detail"] = d + " · Retour pour revenir au menu"
         elif snap.get("diag_en_cours"):
             st["title"] = "Serveur muet depuis %d s · diagnostic VPN / fournisseur en cours" % muet
         elif verdict and age is not None and age < 120 and muet > 5:
@@ -2230,6 +2290,20 @@ class Player(QObject):
         if not (self._playing and it and it.get("kind") == "live"):
             return
         st = it.get("streams") or []
+        err, t = MPV_ERR
+        if "458" in err and time.time() - t < 30 and not getattr(self, "_acct_wait", False):
+            # Refus « compte déjà utilisé » : changer de flux ne sert à rien (même compte) et chaque essai
+            # prolonge le refus. On arrête tout, le relais ferme ce qui reste, et on attend que le fournisseur
+            # compte la place libre avant de relancer la même chaîne.
+            PROBE.event("direct : compte occupé (458)")
+            print("direct : compte occupé (458), attente de la place libre", flush=True)
+            self._acct_wait = True
+            if self.mpv:
+                self.mpv.send(["stop"])
+            threading.Thread(target=self._live_account_wait, args=(it,), daemon=True).start()
+            return
+        if getattr(self, "_acct_wait", False):
+            return
         PROBE.event("direct bloqué", raison=why, flux=it.get("_tried", 1), sur=len(st))
         print("direct bloqué (%s) : flux suivant" % why, flush=True)
         self._recon = []
