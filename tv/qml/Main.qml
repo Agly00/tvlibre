@@ -40,7 +40,7 @@ Window {
     property int liveIndex: 0
     property bool bannerVisible: true
     // Film, épisode, replay : image arrêtée sans pause demandée → état réel à l'écran (calculé par l'app)
-    readonly property bool vodBusy: mode === "vod" && !!player.vodState.show && !remote.standby
+    readonly property bool vodBusy: (mode === "vod" || mode === "live") && !!player.vodState.show && !remote.standby
     property int spinStep: 0
     Timer { interval: 250; repeat: true; running: vodBusy; onTriggered: spinStep = (spinStep + 1) % 8 }
     // Fiche film : synopsis, Lire / Télécharger

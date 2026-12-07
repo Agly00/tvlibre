@@ -11,6 +11,7 @@ Lancement :
   python3 tvlibre_tv.py --demo --shot sortie.png --page films   # capture d'écran (sans écran, sans vidéo)
 """
 import argparse
+import hashlib
 import json
 import os
 import random
@@ -361,7 +362,7 @@ class Catalog(QObject):
                     continue
                 # (identifiant : le premier flux Xtream, pour le guide et le replay, même si Netplus passe d'abord)
                 xid = next((x["id"] for x in st if x["id"]), "")
-                ch = {"id": xid or st[0]["url"], "url": st[0]["url"], "streams": st, "name": c["name"], "logo": logo_pick(c.get("logos") or [c.get("logo", "")]),
+                ch = {"id": xid or st[0]["url"], "url": st[0]["url"], "streams": st, "name": c["name"], "gid": c.get("gid") or c["name"], "logo": logo_pick(c.get("logos") or [c.get("logo", "")]),
                       "logo_src": c.get("logo", ""), "logos": [x for x in (c.get("logos") or [c.get("logo", "")]) if x], "num": num,
                       "kind": "live", "group": title, "archive": max(x["archive_days"] for x in st),
                       "hue": rnd.random() if rnd else 0.6}
@@ -628,7 +629,8 @@ def _sh(cmd, timeout=5):
 
 
 def _mask(u):
-    return re.sub(r"/(live|movie|series|timeshift)/[^/]+/[^/]+/", r"/\1/***/***/", u or "")
+    u = re.sub(r"/(live|movie|series|timeshift)/[^/]+/[^/]+/", r"/\1/***/***/", u or "")
+    return re.sub(r"tok_[A-Za-z0-9._~-]+", "tok_***", u)          # (jeton Netplus : jamais hors du Raspberry)
 
 
 class Probe:
@@ -1141,6 +1143,8 @@ class MpvProc:
         for line in self.proc.stdout:
             line = _mask(line.rstrip())
             print("[mpv]", line, flush=True)
+            if re.search(r"failed|Failed|timed out|Error|error|Server returned|refused", line) and "subtitle" not in line:
+                MPV_ERR[:] = [line, time.time()]                  # (cause montrée dans le bandeau d'état du direct)
             if "Will reconnect" in line and time.time() - self.__dict__.get("_last_rc", 0) > 5:
                 self.__dict__["_last_rc"] = time.time()            # (une note toutes les 5 s au plus)
                 PROBE.event("reconnexion", detail=line[-160:])
@@ -1508,6 +1512,71 @@ def _proxy_snapshot():
 VOLUME_FILE = os.path.join(DATA, "volume.json")
 
 
+class StreamMemory:
+    """Flux qui a marché la dernière fois, par chaîne : mis en tête à l'ouverture suivante (07/12 : « le canal qui
+    fonctionne » plutôt que Netplus d'abord). Retenu dès la première image ; un flux qui échoue cède sa place au
+    premier qui donne une image."""
+    PATH = os.path.join(DATA, "flux-ok.json")
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        try:
+            self.d = json.load(open(self.PATH))
+        except Exception:
+            self.d = {}
+
+    @staticmethod
+    def key(s):
+        if s.get("id"):
+            return "xt:%s" % s["id"]
+        return "np:" + hashlib.sha1((s.get("url") or "").encode()).hexdigest()[:12]
+
+    def order(self, gid, streams):
+        k = self.d.get(gid)
+        if not k:
+            return streams
+        return sorted(streams, key=lambda s: 0 if self.key(s) == k else 1)
+
+    def mark(self, gid, s):
+        k = self.key(s)
+        with self.lock:
+            if self.d.get(gid) == k:
+                return
+            self.d[gid] = k
+            try:
+                os.makedirs(DATA, exist_ok=True)
+                tmp = self.PATH + ".tmp"
+                json.dump(self.d, open(tmp, "w"))
+                os.replace(tmp, self.PATH)
+            except OSError:
+                pass
+
+
+FLUX_OK = StreamMemory()
+MPV_ERR = ["", 0.0]                   # dernière erreur réseau de mpv (texte, heure)
+
+
+def net_cause(line):
+    """Erreur de mpv → cause en clair"""
+    l = line.lower()
+    if "resolve hostname" in l or "name resolution" in l:
+        return "nom du serveur introuvable (DNS en panne)"
+    if "timed out" in l:
+        return "serveur injoignable (délai dépassé)"
+    if "refused" in l:
+        return "connexion refusée par le serveur"
+    if "tls" in l:
+        return "connexion sécurisée interrompue"
+    m = re.search(r"\b(4\d\d|5\d\d)\b", line)
+    if m:
+        c = m.group(1)
+        return {"403": "accès refusé par le serveur (403)", "404": "flux absent chez le fournisseur (404)",
+                "458": "compte déjà utilisé ailleurs (458)", "401": "compte refusé (401)"}.get(c, "erreur du serveur (%s)" % c)
+    if "first segment" in l or "initialization section" in l:
+        return "le serveur n'envoie pas les premières images"
+    return "flux illisible"
+
+
 def load_volume():
     """Volume gardé d'une lecture, d'une reconnexion et d'un redémarrage à l'autre"""
     try:
@@ -1642,6 +1711,10 @@ class Player(QObject):
         self.since = time.time()
         self._pos, self._dur = 0.0, 0.0
         self._tpos, self._cache_wait = None, False
+        self._live_st, self._live_err = {}, ("", 0.0)
+        if it.get("kind") == "live" and len(it.get("streams") or []) > 1:
+            it["streams"] = FLUX_OK.order(it.get("gid") or it.get("name", ""), it["streams"])
+            it["id"], it["url"], it["_tried"] = it["streams"][0]["id"] or it["id"], it["streams"][0]["url"], 1
         start = 0.0
         if it["kind"] in ("movie", "episode"):
             w = WATCH.get(it["kind"] + ":" + it["id"])
@@ -1718,6 +1791,12 @@ class Player(QObject):
                         title="TV Libre vidéo", osd_level=0, input_vo_keyboard=True,
                         cursor_autohide="always", terminal=True, term_osd="no", term_status_msg="",
                         msg_level="all=warn,vd=info,cplayer=warn")
+        if DRM_VIDEO and opts.get("drm_connector", "").startswith("HDMI-A-"):
+            # Son par la même prise HDMI que l'image, choisie à chaque lancement de mpv. Avant (07/12), la prise du
+            # son était fixée au démarrage de l'app : démarrée télé en veille (pas d'EDID), elle restait sur
+            # « auto », c'est-à-dire la prise casque du Raspberry, et la télé n'avait plus de son.
+            opts["audio_device"] = "alsa/hdmi:CARD=vc4hdmi%d,DEV=0" % (int(opts["drm_connector"][-1]) - 1)
+        print("son : %s" % opts.get("audio_device"), flush=True)
         if os.environ.get("TVLIBRE_TEST_VO"):            # (essais hors du Pi)
             for k in ("gpu_context", "drm_device", "drm_connector", "drm_mode", "audio_device", "hwdec",
                       "gpu_hwdec_interop", "drm_draw_plane", "drm_drmprime_video_plane"):
@@ -1942,6 +2021,7 @@ class Player(QObject):
             it, m = self._item, self.mpv
             if not (self._playing and it and it.get("kind") == "live" and m) or self._paused:
                 last_val, last_move = None, time.time()
+                self._live_st = {}
                 continue
             try:
                 v = (m.get("estimated-frame-number"), m.get("time-pos"))
@@ -1954,11 +2034,43 @@ class Player(QObject):
                 last_move = self._t_load
             started = last_val is not None and any(x is not None for x in last_val)
             idle = now - last_move
+            st = it.get("streams") or []
+            k = max(1, it.get("_tried", 1))
+            if started and idle < 2 and st and k <= len(st):
+                FLUX_OK.mark(it.get("gid") or it.get("name", ""), st[k - 1])
+            self._live_st = self._live_state(it, started, idle, now)
             if (not started and now - self._t_load > self.START_S) or (started and idle > self.FROZEN_S):
                 why = "pas d'image après %d s" % self.START_S if not started else "image figée depuis %.0f s" % idle
                 self._t_load = now + 30                  # (pas de second signal avant que le flux suivant ait sa chance)
                 last_val, last_move = None, now + 30
                 self.liveStuck.emit(why)
+
+    def _live_state(self, it, started, idle, now):
+        """Direct : bandeau d'état comme pour les films dès que l'image manque (recherche du signal, image arrêtée),
+        avec le flux essayé, sa source et la cause réseau vue par mpv"""
+        since_load = now - self._t_load
+        frozen = (not started and since_load > 1.5) or (started and idle >= 2.5)
+        if not frozen or self._paused or since_load < 0:
+            return {}
+        st = it.get("streams") or []
+        k, n = max(1, it.get("_tried", 1)), max(1, len(st))
+        cur = st[k - 1] if 0 < k <= len(st) else {}
+        src = "Netplus" if "netplus" in (cur.get("url") or "").lower() else "fournisseur"
+        if not started:
+            title = "Recherche du signal · flux %d sur %d (%s) · %d s" % (k, n, src, since_load)
+        else:
+            title = "Image arrêtée depuis %d s · flux %d sur %d (%s)" % (idle, k, n, src)
+        nxt = (self.START_S if not started else self.FROZEN_S) - (since_load if not started else idle)
+        if self._cycles > 2:
+            title = "Aucun flux de la chaîne ne répond · nouvel essai du même flux"
+        detail = []
+        err, t = MPV_ERR
+        if err and now - t < 20 and t >= self._t_load - 1:
+            detail.append(net_cause(err))
+        if n > 1 and self._cycles <= 2 and nxt > 0:
+            detail.append("flux suivant dans %d s" % max(1, round(nxt)))
+        detail.append("Retour pour revenir au menu")
+        return {"show": True, "title": title, "detail": " · ".join(detail), "reserve": "", "low": False, "ahead": 0}
 
     # Films, épisodes, replays : l'état réel affiché dès que l'image s'arrête sans pause demandée (bandeau d'état),
     # et la réserve en avance dans la barre du film. Lu hors de l'interface, sans jamais interroger mpv (il peut
@@ -1992,6 +2104,8 @@ class Player(QObject):
     def _vod_step(self, last_pos, last_move, last_kick):
         it = self._item
         kind = it.get("kind") if it else None
+        if kind == "live" and self._playing and not getattr(self, "_asleep", False):
+            return dict(getattr(self, "_live_st", {}) or {}), None, time.time(), last_kick
         if not (self._playing and kind in ("movie", "episode", "replay")) or getattr(self, "_asleep", False):
             return {}, None, time.time(), last_kick
         now = time.time()

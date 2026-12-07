@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import http.client, urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.24.11"
+VERSION = "1.24.12"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -2958,6 +2958,7 @@ WantedBy=multi-user.target
 def _mask(t):
     """Journaux montrés hors du Raspberry : jamais d'identifiant ni de mot de passe IPTV"""
     t = re.sub(r"/(live|movie|series|timeshift)/[^/\s]+/[^/\s]+/", r"/\1/***/***/", t)
+    t = re.sub(r"tok_[A-Za-z0-9._~-]+", "tok_***", t)          # (jeton Netplus)
     return re.sub(r"(username|password|token)=[^&\s\"']+", r"\1=***", t)
 
 
