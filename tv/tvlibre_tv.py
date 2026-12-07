@@ -2152,8 +2152,8 @@ class Player(QObject):
             elif c.get("erreur"):
                 d = "vérification des connexions impossible (%s)" % c["erreur"]
             elif c:
-                d = "toutes nos connexions sont fermées" + (" (" + ", ".join(c["fermees"]) + ")" if c.get("fermees") else "") \
-                    + " · le fournisseur libère la session"
+                d = "aucune connexion du Raspberry ouverte" + (" (fermé : " + ", ".join(c["fermees"]) + ")" if c.get("fermees") else "") \
+                    + " · le fournisseur garde une ancienne session (coupure du Wi-Fi) ou un autre appareil lit · libérée en général en quelques minutes"
             else:
                 d = "vérification des connexions en cours"
             st["detail"] = d + " · refus %d · Retour pour revenir au menu" % (snap.get("refus_458") or 1)

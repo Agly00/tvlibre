@@ -20,7 +20,9 @@ import subprocess
 import sys
 import http.client
 import http.server
+import socket
 import socketserver
+import struct
 import threading
 import time
 import urllib.parse
@@ -262,8 +264,25 @@ class Film:
                 raise IOError("HTTP %d" % r.status)
             sock.settimeout(SILENT_S)
             r.headers = r.msg
+            self._sock = sock
             return r
         raise IOError("trop de redirections")
+
+    def _reset_stale(self):
+        """Connexions restées muettes (coupure du Wi-Fi) : fermées net (RST) maintenant que le réseau répond, avant
+        d'en ouvrir une nouvelle. Fermées pendant la coupure, leur fin ne parvenait pas au fournisseur, qui gardait
+        une session fantôme et refusait la suivante (« compte déjà utilisé », 458, 07/12)."""
+        stale, self._stale = getattr(self, "_stale", []), []
+        for sk in stale:
+            try:
+                sk.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                sk.close()
+                self.stats["fermetures_nettes"] = self.stats.get("fermetures_nettes", 0) + 1
+            except OSError:
+                pass
+        if stale:
+            self.log("films : %d ancienne(s) connexion(s) fermée(s) net avant de reconnecter" % len(stale))
+            time.sleep(0.5)
 
     def _stream_from(self, start):
         # au plus une ouverture de connexion par seconde et demie (sauts en rafale : le Wi-Fi du Raspberry et le
@@ -272,6 +291,7 @@ class Film:
         if gap < 1.5:
             time.sleep(1.5 - gap)
         self._last_open = time.time()
+        self._reset_stale()
         r = self._open(start)
         with self.cond:
             self.stats["connexions"] += 1
@@ -292,7 +312,16 @@ class Film:
         slow_since = None
         pos = start
         while not self.closed:
-            data = r.read(64 << 10)          # (délai de lecture : SILENT_S, connexion muette → exception)
+            try:
+                data = r.read(64 << 10)      # (délai de lecture : SILENT_S, connexion muette → exception)
+            except (socket.timeout, TimeoutError):
+                # muette : pas fermée tout de suite (le réseau est peut-être coupé, la fin se perdrait) ; elle le
+                # sera net juste avant la prochaine connexion
+                sk = getattr(self, "_sock", None)
+                if sk is not None:
+                    self._stale = (getattr(self, "_stale", []) + [sk])[-4:]
+                    self._sock = None
+                raise
             if not data:
                 r.close()
                 return

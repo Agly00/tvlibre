@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import http.client, urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.24.12"
+VERSION = "1.24.13"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -2535,7 +2535,30 @@ def survival_setup():
             log("survie : chien de garde matériel actif (redémarrage seul si le système se fige)")
     except Exception as e:
         log("survie : réglage impossible :", e)
+    # Puce Wi-Fi qui se fige (« brcmf_proto_bcdc_msg failed w/status -110 », 13 pertes de la box en 12 min le 07/12) :
+    # réglages connus du pilote (pas d'itinérance, fonctions du micrologiciel en cause coupées) et économie d'énergie
+    # coupée aussi côté NetworkManager (il la remettait à chaque connexion : « power save enabled » au démarrage)
+    try:
+        drv = _write_if_changed("/etc/modprobe.d/tvlibre-brcmfmac.conf",
+                                "options brcmfmac roamoff=1 feature_disable=0x82000\n")
+        nm = os.path.isdir("/etc/NetworkManager") and _write_if_changed(
+            "/etc/NetworkManager/conf.d/tvlibre-wifi.conf", "[connection]\nwifi.powersave = 2\n")
+        if nm:
+            sh(["systemctl", "reload", "NetworkManager"], timeout=20)
+        if drv:
+            log("survie : réglages anti-blocage de la puce Wi-Fi, pilote rechargé (coupure de 15 s environ)")
+            sh(["modprobe", "-r", "brcmfmac"], timeout=20)
+            time.sleep(3)
+            sh(["modprobe", "brcmfmac"], timeout=20)
+            time.sleep(12)
+    except Exception as e:
+        log("survie : réglages Wi-Fi impossibles :", e)
     sh(["iw", "dev", "wlan0", "set", "power_save", "off"])
+
+
+def _wifi_stalls():
+    """Nombre de blocages de la puce Wi-Fi notés par le noyau depuis le démarrage"""
+    return len(re.findall(r"brcmf\S*: .*(-110|failed w/status)", sh(["dmesg"], timeout=10)))
 
 
 NET_LOG = "/var/lib/tvlibre/reseau.log"
@@ -2559,6 +2582,7 @@ def net_guard_loop():
     du noyau, dans un fichier qui survit au redémarrage."""
     time.sleep(60)
     down_since, step, last_beat, armed = None, 0, 0.0, False
+    stalls0, stalls_at_down = _wifi_stalls(), 0
     while True:
         time.sleep(5)
         try:
@@ -2577,8 +2601,10 @@ def net_guard_loop():
             last_beat = now
             link = sh(["iw", "dev", "wlan0", "link"]).replace("\n", " ")
             sig = re.search(r"signal: (-?\d+)", link)
-            log("battement : box %s · Wi-Fi %s · charge %s" % ("ok" if ok else "injoignable",
-                (sig.group(1) + " dBm") if sig else "non connecté", open("/proc/loadavg").read().split()[0]))
+            st = _wifi_stalls()
+            log("battement : box %s · Wi-Fi %s · charge %s · puce figée %d fois en 5 min" % ("ok" if ok else "injoignable",
+                (sig.group(1) + " dBm") if sig else "non connecté", open("/proc/loadavg").read().split()[0], st - stalls0))
+            stalls0 = st
         if ok and not armed:
             armed = True                       # (la box a répondu au moins une fois : le test est fiable ici)
             log("réseau : gardien actif (box %s)" % gw)
@@ -2591,10 +2617,14 @@ def net_guard_loop():
             continue
         if down_since is None:
             down_since = now
+            stalls_at_down = _wifi_stalls()
             continue
         lost = now - down_since
         detail = "passerelle %s · %s · noyau : %s" % (gw, sh(["iw", "dev", "wlan0", "link"]).replace("\n", " ")[:160],
                                                        " | ".join(sh(["dmesg"]).splitlines()[-6:])[:600])
+        if step == 0 and lost >= 20 and _wifi_stalls() > stalls_at_down:
+            step = 1                                   # puce figée : se reconnecter ne sert à rien, on la relance
+            lost = max(lost, 60)
         if step == 0 and lost >= 20:
             step = 1
             _net_note("box injoignable depuis %.0f s : Wi-Fi reconnecté · %s" % (lost, detail))
