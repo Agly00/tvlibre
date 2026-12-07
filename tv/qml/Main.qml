@@ -77,15 +77,28 @@ Window {
     property var seriesInfo: ({})
     property var seriesResumeEp: ({})
     // Fiche série (comme le téléphone) : affiche, synopsis, épisode à reprendre, épisodes avec leur résumé
+    // La fiche s'ouvre tout de suite ; les épisodes arrivent du fournisseur sans bloquer la télécommande
+    property bool seriesLoading: false
+    property string seriesError: ""
     function openSeriesSheet(it) {
         openSeries = it
-        seriesEpisodes = catalog.episodes(it.id)
+        seriesEpisodes = []
         seriesInfo = catalog.seriesMeta(it.id)
-        seriesResumeEp = catalog.seriesResume(it.id)
+        seriesResumeEp = ({})
+        seriesLoading = true; seriesError = ""
+        epIndex = 0
+        area = "episodes"
+        catalog.requestEpisodes(String(it.id))
+    }
+    function episodesArrived(id, list, err) {
+        if (!openSeries || String(openSeries.id) !== String(id)) return
+        seriesLoading = false; seriesError = err
+        seriesEpisodes = list
+        seriesInfo = catalog.seriesMeta(id)
+        seriesResumeEp = catalog.seriesResume(id)
         epIndex = 0
         if (seriesResumeEp.id)
             for (var i = 0; i < seriesEpisodes.length; i++) if (seriesEpisodes[i].id === seriesResumeEp.id) { epIndex = i; break }
-        area = "episodes"
     }
     property int epIndex: 0
     property int epgTick: 0
@@ -105,6 +118,7 @@ Window {
     Connections {
         target: catalog
         function onInfoReady(id, info) { if (detailItem && String(detailItem.id) === String(id)) detailInfo = info }
+        function onEpisodesReady(id, list, err) { episodesArrived(id, list, err) }
         function onNotice(t) { noticeText = t; noticeTimer.restart() }
         function onChanged() { groupChannels = catalog.channels(groupIndex) }
         function onEpgReady(sid) { epgTick++ }
@@ -775,6 +789,14 @@ Window {
                     Text { visible: !!seriesResumeEp.id; color: accent; font.pixelSize: 24; font.weight: Font.DemiBold
                            text: "▶  Reprendre S" + seriesResumeEp.season + " É" + seriesResumeEp.episode + "  " + (seriesResumeEp.name || "")
                                  + "  (" + Math.round((seriesResumeEp.progress || 0) * 100) + " %)" }
+                }
+                Text {
+                    visible: seriesLoading || seriesEpisodes.length === 0
+                    x: 40; y: 520; width: parent.width - 80; wrapMode: Text.WordWrap
+                    color: dim; font.pixelSize: 28
+                    text: seriesLoading ? "Chargement des épisodes…  (Retour pour revenir)"
+                          : seriesError ? "Le fournisseur n'a pas répondu (" + seriesError + ").  Retour, puis rouvrir la série."
+                          : "Aucun épisode."
                 }
                 ListView {
                     id: epList

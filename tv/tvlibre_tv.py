@@ -168,6 +168,7 @@ class Catalog(QObject):
     changed = Signal()
     epgReady = Signal(str)
     status = Signal(str)
+    episodesReady = Signal(str, "QVariantList", str)   # (série, épisodes, erreur) : chargés hors de l'interface
     infoReady = Signal(str, "QVariantMap")      # fiche d'un film (synopsis…), demandée à l'ouverture de la fiche
     notice = Signal(str)                        # message court à l'écran (téléchargement ajouté…)
 
@@ -547,6 +548,12 @@ class Catalog(QObject):
 
     @Slot(str, float, float, str, result=str)
     def record(self, sid, start, stop, title):
+        """Enregistrement demandé sur un fil à part (le relais peut mettre du temps) ; résultat en notice"""
+        threading.Thread(target=lambda: self.notice.emit(self._record(sid, start, stop, title) + " : " + title),
+                         daemon=True).start()
+        return "Demande d'enregistrement envoyée"
+
+    def _record(self, sid, start, stop, title):
         """Enregistrement par le relais (clé USB) : à venir = à l'heure de diffusion, passé = depuis le replay"""
         if self.demo or not self.xt:
             return "démonstration"
@@ -565,9 +572,28 @@ class Catalog(QObject):
         except Exception as e:
             return "Raspberry : %s" % str(e)[:60]
 
-    @Slot(str, result="QVariantList")
+    @Slot(str)
+    def requestEpisodes(self, series_id):
+        """Épisodes demandés au fournisseur sur un fil à part (07/12 : demandés sur le fil de l'interface, le
+        fournisseur muet a figé les menus 36,6 s, plus aucune touche). Gardés 15 min."""
+        sid = str(series_id)
+        cache = self.__dict__.setdefault("_eps", {})
+        hit = cache.get(sid)
+        if hit and time.time() - hit[0] < 900:
+            QTimer.singleShot(0, lambda: self.episodesReady.emit(sid, hit[1], ""))
+            return
+
+        def work():
+            try:
+                eps = self.episodes(sid)
+                cache[sid] = (time.time(), eps)
+                self.episodesReady.emit(sid, eps, "")
+            except Exception as e:
+                self.episodesReady.emit(sid, [], str(e)[:80])
+        threading.Thread(target=work, daemon=True).start()
+
     def episodes(self, series_id):
-        """Épisodes d'une série, toutes saisons à la suite"""
+        """Épisodes d'une série, toutes saisons à la suite (appelé hors de l'interface)"""
         if self.demo:
             return [{"id": "%se%d" % (series_id, i), "name": "Épisode %d" % (i + 1), "season": 1 + i // 8, "episode": 1 + i % 8,
                      "ext": "mkv", "kind": "episode"} for i in range(16)]
@@ -1457,6 +1483,9 @@ class UiOverlay(QObject):
                 cost * 1000, getattr(self, "_grab_ms", 0), lag), flush=True)
 
 LAST_KEY = [0.0]
+ESCAPE_KEY = [0.0]                    # dernier appui sur Retour ou Menu (téléphone ou télécommande de la télé)
+APP_T0 = time.monotonic()
+RESCUE_LOG = os.path.join(DATA, "secours.log")
 
 
 def stall_watch(app):
@@ -1489,6 +1518,50 @@ def stall_watch(app):
                     print("interface bloquée %.1f s : %s" % (total, stack), flush=True)
                     PROBE.event("interface lente", bloque_s=round(total, 1), pile=stack[:400])
     threading.Thread(target=watch, daemon=True).start()
+    threading.Thread(target=rescue_watch, args=(beat, main_id), daemon=True).start()
+
+
+def rescue_watch(beat, main_id):
+    """Garde de secours, indépendant de l'interface : Retour et Menu doivent toujours ramener au menu. Si l'interface
+    ne répond plus et qu'on appuie sur Retour ou Menu (3 s de blocage suffisent), ou si elle reste figée plus de 20 s,
+    l'endroit exact du blocage est noté (journal, sonde, carnet de secours gardé sur la carte), puis l'app est
+    relancée : retour au menu en 10 s environ, sans intervention (07/12 : Retour sans effet pendant 36 s)."""
+    import traceback
+    while True:
+        time.sleep(0.5)
+        late = time.monotonic() - beat[0]
+        if late < 3 or time.monotonic() - APP_T0 < 40:
+            continue
+        pressed = ESCAPE_KEY[0] > beat[0]
+        if not pressed and late < 20:
+            continue
+        fr = sys._current_frames().get(main_id)
+        stack = " < ".join("%s:%d %s" % (os.path.basename(f.filename), f.lineno, f.name)
+                           for f in reversed(traceback.extract_stack(fr)[-8:])) if fr else "?"
+        why = "Retour/Menu sans effet" if pressed else "interface figée"
+        msg = "secours : %s, interface bloquée depuis %.1f s : %s → app relancée" % (why, late, stack)
+        print(msg, flush=True)
+        try:
+            PROBE.event("secours", raison=why, bloque_s=round(late, 1), pile=stack[:500])
+        except Exception:
+            pass
+        try:
+            os.makedirs(DATA, exist_ok=True)
+            with open(RESCUE_LOG, "a") as f:
+                f.write(time.strftime("%d/%m %H:%M:%S ") + msg + "\n")
+        except OSError:
+            pass
+        try:
+            p = PLAYER[0]
+            if p is not None and getattr(p, "mpv", None) is not None and hasattr(p.mpv, "proc"):
+                p.mpv.proc.kill()
+        except Exception:
+            pass
+        sys.stdout.flush()
+        os._exit(75)                                  # (systemd relance l'app : Restart=always)
+
+
+PLAYER = [None]
 
 
 def evdev_keys(emit):
@@ -1519,6 +1592,8 @@ def evdev_keys(emit):
             _s, _u, typ, code, val = struct.unpack(fmt, data)
             if typ == 1 and val in (1, 2) and code in codes:
                 LAST_KEY[0] = time.monotonic()
+                if codes[code] in ("back", "menu"):
+                    ESCAPE_KEY[0] = time.monotonic()
                 emit(codes[code])
 
     started = set()
@@ -2840,6 +2915,8 @@ def serve_remote(remote, player, port=8091):
                 return
             if u.path == "/key" and q.get("k") in ("up", "down", "left", "right", "ok", "back", "play", "menu"):
                 LAST_KEY[0] = time.monotonic()
+                if q["k"] in ("back", "menu"):
+                    ESCAPE_KEY[0] = time.monotonic()
                 if q["k"] in ("back", "menu") and player._playing:
                     print("touche %s pendant la lecture (téléphone)" % q["k"], flush=True)
                 remote.key.emit(q["k"])
@@ -2957,6 +3034,7 @@ def main():
     if not engine.rootObjects():
         sys.exit("interface introuvable ou invalide")
     player.window = engine.rootObjects()[0]          # (remise au-dessus après une relance de mpv)
+    PLAYER[0] = player
     stall_watch(app)
     if external and DRM_VIDEO:
         player.overlay = UiOverlay(player.window, player)
