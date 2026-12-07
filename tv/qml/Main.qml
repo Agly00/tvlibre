@@ -6,7 +6,7 @@ import QtQuick.Window
 Window {
     id: win
     visible: true
-    width: 1920; height: 1080
+    width: offscreenUi ? 1280 : 1920; height: offscreenUi ? 720 : 1080   // (sur le Pi : dessinée directement en 720p, taille de l'écran ; 2,25 fois moins de points à calculer à chaque image)
     visibility: (demoMode || offscreenUi) ? Window.Windowed : Window.FullScreen
     // (vidéo à part sous l'interface : fond transparent, sinon il la cacherait)
     color: offscreenUi ? "#010001" : (externalVideo ? "transparent" : "black")   // (#010001 : clé rendue transparente avant mpv)
@@ -397,6 +397,9 @@ Window {
     }
 
     // ---------------------------------------------------------------- dessin (1920×1080 mis à l'échelle)
+    property int volLevel: 100
+    property bool volMuted: false
+
     Item {
         id: stage
         width: 1920; height: 1080
@@ -935,155 +938,162 @@ Window {
         }
     }
 
-    Rectangle {
-        visible: toast !== ""
-        anchors.top: parent.top; anchors.topMargin: 40; anchors.horizontalCenter: parent.horizontalCenter
-        width: toastText.implicitWidth + 60; height: 70; radius: 35; color: "#ee1c1c22"
-        Text { id: toastText; anchors.centerIn: parent; text: toast; color: "white"; font.pixelSize: 26 }
-    }
+    // Bandeaux et fenêtres par-dessus tout (même échelle que le dessin)
+    Item {
+        id: hud
+        width: 1920; height: 1080
+        anchors.centerIn: parent
+        scale: stage.scale
+        z: 1
 
-    Component.onCompleted: {
-        if (startPage === "films") { page = 1; area = "rows" }
-        else if (startPage === "series") { page = 2; area = "rows" }
-        else if (startPage === "lecture") { gridDemo.start() }
-        else if (startPage === "programme") { page = 4; area = "guide" }
-        else { page = 0; area = "grid" }
-    }
-    Timer {
-        id: gridDemo; interval: 800
-        onTriggered: { if (groupChannels.length) { gridIndex = 2; playLive(groupChannels, 2) } }
-    }
+        Rectangle {
+            visible: toast !== ""
+            anchors.top: parent.top; anchors.topMargin: 40; anchors.horizontalCenter: parent.horizontalCenter
+            width: toastText.implicitWidth + 60; height: 70; radius: 35; color: "#ee1c1c22"
+            Text { id: toastText; anchors.centerIn: parent; text: toast; color: "white"; font.pixelSize: 26 }
+        }
 
-    // Fiche film
-    Rectangle {
-        anchors.fill: parent; color: "#f00c0c10"; z: 900
-        visible: area === "detail" && detailItem !== null && mode === "menu"
-        Row {
-            anchors.fill: parent; anchors.margins: 90; spacing: 60
-            Image {
-                width: 420; height: 630; fillMode: Image.PreserveAspectCrop; asynchronous: true
-                // (vidée à la fermeture : sinon l'affiche du film précédent restait le temps du chargement)
-                source: area === "detail" ? (detailInfo.cover || (detailItem ? detailItem.poster || "" : "")) : ""
-            }
-            Column {
-                width: parent.width - 480; spacing: 24
-                Text { width: parent.width; text: detailItem ? detailItem.name : ""; color: "white"; font.pixelSize: 52; font.weight: Font.Bold; wrapMode: Text.WordWrap }
-                Text {
-                    width: parent.width; color: "#aaa"; font.pixelSize: 26
-                    text: [detailInfo.year, detailInfo.genre, detailInfo.duration, detailInfo.rating ? "★ " + detailInfo.rating : ""].filter(function(x){ return x }).join("  ·  ")
+        Component.onCompleted: {
+            if (startPage === "films") { page = 1; area = "rows" }
+            else if (startPage === "series") { page = 2; area = "rows" }
+            else if (startPage === "lecture") { gridDemo.start() }
+            else if (startPage === "programme") { page = 4; area = "guide" }
+            else { page = 0; area = "grid" }
+        }
+        Timer {
+            id: gridDemo; interval: 800
+            onTriggered: { if (groupChannels.length) { gridIndex = 2; playLive(groupChannels, 2) } }
+        }
+
+        // Fiche film
+        Rectangle {
+            anchors.fill: parent; color: "#f00c0c10"; z: 900
+            visible: area === "detail" && detailItem !== null && mode === "menu"
+            Row {
+                anchors.fill: parent; anchors.margins: 90; spacing: 60
+                Image {
+                    width: 420; height: 630; fillMode: Image.PreserveAspectCrop; asynchronous: true
+                    // (vidée à la fermeture : sinon l'affiche du film précédent restait le temps du chargement)
+                    source: area === "detail" ? (detailInfo.cover || (detailItem ? detailItem.poster || "" : "")) : ""
                 }
-                Text {
-                    width: parent.width; color: "#ddd"; font.pixelSize: 28; wrapMode: Text.WordWrap; maximumLineCount: 9; elide: Text.ElideRight
-                    text: detailInfo.plot === undefined ? "Chargement du résumé…" : (detailInfo.plot || "Pas de résumé sur le serveur pour ce film.")
-                }
-                Text {
-                    width: parent.width; color: "#888"; font.pixelSize: 22; wrapMode: Text.WordWrap; maximumLineCount: 2; elide: Text.ElideRight
-                    visible: !!(detailInfo.director || detailInfo.cast)
-                    text: (detailInfo.director ? "Réalisation : " + detailInfo.director + "   " : "") + (detailInfo.cast ? "Avec : " + detailInfo.cast : "")
-                }
-                Row {
-                    spacing: 30
-                    Repeater {
-                        model: ["▶  Lire", "⬇  Télécharger"]
-                        Rectangle {
-                            width: 300; height: 80; radius: 16
-                            color: detailBtn === index ? "white" : "#2c2c33"
-                            Text { anchors.centerIn: parent; text: modelData; font.pixelSize: 30; font.weight: Font.DemiBold
-                                   color: detailBtn === index ? "#111" : "white" }
+                Column {
+                    width: parent.width - 480; spacing: 24
+                    Text { width: parent.width; text: detailItem ? detailItem.name : ""; color: "white"; font.pixelSize: 52; font.weight: Font.Bold; wrapMode: Text.WordWrap }
+                    Text {
+                        width: parent.width; color: "#aaa"; font.pixelSize: 26
+                        text: [detailInfo.year, detailInfo.genre, detailInfo.duration, detailInfo.rating ? "★ " + detailInfo.rating : ""].filter(function(x){ return x }).join("  ·  ")
+                    }
+                    Text {
+                        width: parent.width; color: "#ddd"; font.pixelSize: 28; wrapMode: Text.WordWrap; maximumLineCount: 9; elide: Text.ElideRight
+                        text: detailInfo.plot === undefined ? "Chargement du résumé…" : (detailInfo.plot || "Pas de résumé sur le serveur pour ce film.")
+                    }
+                    Text {
+                        width: parent.width; color: "#888"; font.pixelSize: 22; wrapMode: Text.WordWrap; maximumLineCount: 2; elide: Text.ElideRight
+                        visible: !!(detailInfo.director || detailInfo.cast)
+                        text: (detailInfo.director ? "Réalisation : " + detailInfo.director + "   " : "") + (detailInfo.cast ? "Avec : " + detailInfo.cast : "")
+                    }
+                    Row {
+                        spacing: 30
+                        Repeater {
+                            model: ["▶  Lire", "⬇  Télécharger"]
+                            Rectangle {
+                                width: 300; height: 80; radius: 16
+                                color: detailBtn === index ? "white" : "#2c2c33"
+                                Text { anchors.centerIn: parent; text: modelData; font.pixelSize: 30; font.weight: Font.DemiBold
+                                       color: detailBtn === index ? "#111" : "white" }
+                            }
                         }
                     }
                 }
             }
         }
-    }
 
-    // Message court (téléchargement ajouté…)
-    Rectangle {
-        z: 950; visible: noticeText !== ""; radius: 14; color: "#e0202028"
-        anchors.horizontalCenter: parent.horizontalCenter; anchors.bottom: parent.bottom; anchors.bottomMargin: 80
-        width: noticeLabel.implicitWidth + 60; height: 70
-        Text { id: noticeLabel; anchors.centerIn: parent; text: noticeText; color: "white"; font.pixelSize: 28 }
-    }
+        // Message court (téléchargement ajouté…)
+        Rectangle {
+            z: 950; visible: noticeText !== ""; radius: 14; color: "#e0202028"
+            anchors.horizontalCenter: parent.horizontalCenter; anchors.bottom: parent.bottom; anchors.bottomMargin: 80
+            width: noticeLabel.implicitWidth + 60; height: 70
+            Text { id: noticeLabel; anchors.centerIn: parent; text: noticeText; color: "white"; font.pixelSize: 28 }
+        }
 
-    // ------------------------------------------------ état du film quand l'image s'arrête
-    Rectangle {
-        z: 940; visible: vodBusy && !tracksOpen
-        anchors.horizontalCenter: parent.horizontalCenter
-        anchors.verticalCenter: parent.verticalCenter; anchors.verticalCenterOffset: -140
-        width: 1240; height: vodStateCol.height + 60; radius: 26
-        color: "#e6141418"
-        Column {
-            id: vodStateCol
-            anchors.centerIn: parent; width: parent.width - 80; spacing: 16
-            Row {
-                anchors.horizontalCenter: parent.horizontalCenter; spacing: 14
-                Repeater {
-                    model: 8
-                    Rectangle {
-                        width: 16; height: 16; radius: 8
-                        color: index === spinStep ? accent : (index === (spinStep + 7) % 8 ? "#a0ff453a" : "#40ffffff")
+        // ------------------------------------------------ état du film quand l'image s'arrête
+        Rectangle {
+            z: 940; visible: vodBusy && !tracksOpen
+            anchors.horizontalCenter: parent.horizontalCenter
+            anchors.verticalCenter: parent.verticalCenter; anchors.verticalCenterOffset: -140
+            width: 1240; height: vodStateCol.height + 60; radius: 26
+            color: "#e6141418"
+            Column {
+                id: vodStateCol
+                anchors.centerIn: parent; width: parent.width - 80; spacing: 16
+                Row {
+                    anchors.horizontalCenter: parent.horizontalCenter; spacing: 14
+                    Repeater {
+                        model: 8
+                        Rectangle {
+                            width: 16; height: 16; radius: 8
+                            color: index === spinStep ? accent : (index === (spinStep + 7) % 8 ? "#a0ff453a" : "#40ffffff")
+                        }
                     }
                 }
-            }
-            Text {
-                width: parent.width; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap
-                text: player.vodState.title || ""; color: fg; font.pixelSize: 34; font.weight: Font.DemiBold
-            }
-            Text {
-                visible: text !== ""
-                width: parent.width; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap
-                text: player.vodState.detail || ""; color: dim; font.pixelSize: 22
+                Text {
+                    width: parent.width; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap
+                    text: player.vodState.title || ""; color: fg; font.pixelSize: 34; font.weight: Font.DemiBold
+                }
+                Text {
+                    visible: text !== ""
+                    width: parent.width; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap
+                    text: player.vodState.detail || ""; color: dim; font.pixelSize: 22
+                }
             }
         }
-    }
-    Timer { id: noticeTimer; interval: 4000; onTriggered: noticeText = "" }
+        Timer { id: noticeTimer; interval: 4000; onTriggered: noticeText = "" }
 
-    // Volume : barre affichée 2,5 s à chaque Son +, Son − ou Muet
-    property int volLevel: 100
-    property bool volMuted: false
-    Connections {
-        target: remote
-        function onVolumeShown(v, m) { volLevel = v; volMuted = m; volBox.opacity = 1; volTimer.restart() }
-    }
-    Timer { id: volTimer; interval: 2500; onTriggered: volBox.opacity = 0 }
-    Rectangle {
-        id: volBox
-        z: 980; opacity: 0; visible: opacity > 0
-        Behavior on opacity { NumberAnimation { duration: 200 } }
-        // (mode mpv seul à l'écran : en bas, sous la vidéo réduite ; sinon en haut à droite)
-        anchors.right: parent.right; anchors.margins: 60
-        anchors.top: parent.top
-        width: 460; height: 96; radius: 20; color: "#e0181820"
-        Row {
-            anchors.centerIn: parent; spacing: 24
-            Text { text: volMuted ? "Muet" : "Son"; color: fg; font.pixelSize: 30; width: 80; anchors.verticalCenter: parent.verticalCenter }
-            Rectangle {
-                width: 240; height: 14; radius: 7; color: "#40ffffff"; anchors.verticalCenter: parent.verticalCenter
-                Rectangle { width: parent.width * Math.min(1, volLevel / 130); height: parent.height; radius: 7
-                            color: volMuted ? "#80ffffff" : accent }
+        // Volume : barre affichée 2,5 s à chaque Son +, Son − ou Muet
+        Connections {
+            target: remote
+            function onVolumeShown(v, m) { volLevel = v; volMuted = m; volBox.opacity = 1; volTimer.restart() }
+        }
+        Timer { id: volTimer; interval: 2500; onTriggered: volBox.opacity = 0 }
+        Rectangle {
+            id: volBox
+            z: 980; opacity: 0; visible: opacity > 0
+            Behavior on opacity { NumberAnimation { duration: 200 } }
+            // (mode mpv seul à l'écran : en bas, sous la vidéo réduite ; sinon en haut à droite)
+            anchors.right: parent.right; anchors.margins: 60
+            anchors.top: parent.top
+            width: 460; height: 96; radius: 20; color: "#e0181820"
+            Row {
+                anchors.centerIn: parent; spacing: 24
+                Text { text: volMuted ? "Muet" : "Son"; color: fg; font.pixelSize: 30; width: 80; anchors.verticalCenter: parent.verticalCenter }
+                Rectangle {
+                    width: 240; height: 14; radius: 7; color: "#40ffffff"; anchors.verticalCenter: parent.verticalCenter
+                    Rectangle { width: parent.width * Math.min(1, volLevel / 130); height: parent.height; radius: 7
+                                color: volMuted ? "#80ffffff" : accent }
+                }
+                Text { text: volMuted ? "" : volLevel; color: fg; font.pixelSize: 30; width: 60; anchors.verticalCenter: parent.verticalCenter }
             }
-            Text { text: volMuted ? "" : volLevel; color: fg; font.pixelSize: 30; width: 60; anchors.verticalCenter: parent.verticalCenter }
         }
-    }
 
-    // Mise à jour prête (le relais ne relance jamais l'app pendant une lecture)
-    Rectangle {
-        z: 990; visible: remote.updateReady && !remote.standby
-        anchors.centerIn: parent; width: 1100; height: 360; radius: 24
-        color: "#f0202028"; border.color: accent; border.width: 3
-        Column {
-            anchors.centerIn: parent; spacing: 22
-            Text { anchors.horizontalCenter: parent.horizontalCenter; text: "Mise à jour prête"; color: fg; font.pixelSize: 44; font.weight: Font.Bold }
-            Text { anchors.horizontalCenter: parent.horizontalCenter; text: "Pour installer : touche le grand pavé de la télécommande du téléphone"; color: fg; font.pixelSize: 28 }
-            Text { anchors.horizontalCenter: parent.horizontalCenter; text: "(ou Lecture ⏯) · l'image revient en 10 secondes"; color: dim; font.pixelSize: 24 }
-            Text { anchors.horizontalCenter: parent.horizontalCenter; text: "Retour : plus tard"; color: dim; font.pixelSize: 28 }
+        // Mise à jour prête (le relais ne relance jamais l'app pendant une lecture)
+        Rectangle {
+            z: 990; visible: remote.updateReady && !remote.standby
+            anchors.centerIn: parent; width: 1100; height: 360; radius: 24
+            color: "#f0202028"; border.color: accent; border.width: 3
+            Column {
+                anchors.centerIn: parent; spacing: 22
+                Text { anchors.horizontalCenter: parent.horizontalCenter; text: "Mise à jour prête"; color: fg; font.pixelSize: 44; font.weight: Font.Bold }
+                Text { anchors.horizontalCenter: parent.horizontalCenter; text: "Pour installer : touche le grand pavé de la télécommande du téléphone"; color: fg; font.pixelSize: 28 }
+                Text { anchors.horizontalCenter: parent.horizontalCenter; text: "(ou Lecture ⏯) · l'image revient en 10 secondes"; color: dim; font.pixelSize: 24 }
+                Text { anchors.horizontalCenter: parent.horizontalCenter; text: "Retour : plus tard"; color: dim; font.pixelSize: 28 }
+            }
         }
-    }
 
-    // Veille : écran noir par-dessus tout (le téléviseur est aussi mis en veille par HDMI)
-    Rectangle {
-        anchors.fill: parent; color: "black"; z: 1000
-        visible: remote.standby
-        Text { anchors.centerIn: parent; text: "TV Libre · veille"; color: "#333"; font.pixelSize: 28 }
+        // Veille : écran noir par-dessus tout (le téléviseur est aussi mis en veille par HDMI)
+        Rectangle {
+            anchors.fill: parent; color: "black"; z: 1000
+            visible: remote.standby
+            Text { anchors.centerIn: parent; text: "TV Libre · veille"; color: "#333"; font.pixelSize: 28 }
+        }
     }
 }

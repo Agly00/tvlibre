@@ -1339,6 +1339,9 @@ class UiOverlay(QObject):
         self.dirty, self.n, self.grabbing, self.last, self.shown = True, 0, False, None, False
         self.paths = ["/dev/shm/tvlibre-ui-%d.bgra" % i for i in (0, 1)]
         win.afterRendering.connect(self._mark, Qt.DirectConnection)
+        import queue
+        self._job, self._working = queue.Queue(maxsize=1), False
+        threading.Thread(target=self._worker, daemon=True).start()
         self.t = QTimer(self)
         self.t.timeout.connect(self._push)
         self.t.start(50)
@@ -1350,76 +1353,108 @@ class UiOverlay(QObject):
     def force(self):
         self.dirty, self.last, self.shown = True, None, False
 
+    # Chemin d'une image d'interface vers l'écran. Seule la capture (grabWindow) reste sur le fil de l'interface ;
+    # transparence, empreinte, écriture et envoi à mpv se font sur un fil à part. Avant (07/12), tout se faisait
+    # sur le fil de l'interface : 250 ms et plus par image, les touches attendaient derrière (menus très lents).
     def _push(self):
         if not self.player.mpv:
             return
-        # Taille de l'interface = taille d'affichage de mpv (720p ou 1080p) : sinon seul un quart apparaissait
-        now = time.time()
-        if now - getattr(self, "_osd_at", 0) > 3:
-            self._osd_at = now
-            w, h = self.player.mpv.get("osd-width"), self.player.mpv.get("osd-height")
-            if w and h and (int(w), int(h)) != getattr(self, "osd", None):
-                self.osd = (int(w), int(h))
-                self.dirty, self.last = True, None
         needed = bool(self.win.property("overlayNeeded"))
         # Lecture sans rien à montrer (ni menu, ni bandeau, ni volume) : aucun calque d'interface
         if not needed:
-            if self.shown:
-                self.player.mpv.command("overlay-remove", 0)
+            if self.shown and not self._working:
                 self.shown, self.last = False, None
+                self.player.mpv.send(["overlay-remove", 0])
             return
-        if not self.dirty and self.shown:
+        if (not self.dirty and self.shown) or self._working:
             return
         self.dirty = False
         t0 = time.monotonic()
+        self.grabbing = True
         try:
-            from PySide6.QtGui import QImage
-            import zlib
-            self.grabbing = True
+            img = self.win.grabWindow()
+        except Exception as e:
+            print("interface → mpv :", e, flush=True)
+            return
+        finally:
+            self.grabbing = False
+        self._grab_ms = (time.monotonic() - t0) * 1000
+        self._working = True
+        self._job.put((img, t0))
+
+    def _worker(self):
+        import queue
+        while True:
+            img, t0 = self._job.get()
             try:
-                img = self.win.grabWindow()
+                self._send_image(img, t0)
+            except Exception as e:
+                print("interface → mpv :", e, flush=True)
             finally:
-                self.grabbing = False
-            if not getattr(self, "_fmt_noted", False):
-                self._fmt_noted = True
-                print("interface : image %s, alpha %s" % (img.format(), img.hasAlphaChannel()), flush=True)
-            # Fond de l'interface = couleur clé (#010001) rendue transparente ici : sur le Pi, Qt hors écran dessine
-            # sans canal alpha (RGB32, relevé du 30/11), d'où un fond noir derrière le bandeau et le volume
+                self._working = False
+
+    def _send_image(self, img, t0):
+        from PySide6.QtGui import QImage
+        import zlib
+        mpv = self.player.mpv
+        if not mpv:
+            return
+        now = time.time()
+        if now - getattr(self, "_osd_at", 0) > 3:            # taille d'affichage de mpv (720p ou 1080p)
+            self._osd_at = now
+            w, h = mpv.get("osd-width"), mpv.get("osd-height")
+            if w and h and (int(w), int(h)) != getattr(self, "osd", None):
+                self.osd = (int(w), int(h))
+                self.last = None
+        if not getattr(self, "_fmt_noted", False):
+            self._fmt_noted = True
+            print("interface : image %s, %dx%d, alpha %s" % (img.format(), img.width(), img.height(),
+                                                            img.hasAlphaChannel()), flush=True)
+        osd = getattr(self, "osd", None)
+        if osd and (img.width(), img.height()) != osd:
+            img = img.scaled(osd[0], osd[1], Qt.IgnoreAspectRatio, Qt.FastTransformation)
+        # Fond de l'interface = couleur clé (#010001) rendue transparente : sur le Pi, Qt hors écran dessine sans
+        # canal alpha (RGB32). Le reste est opaque, donc BGRA prémultiplié = mêmes octets, clé mise à zéro.
+        img = img.convertToFormat(QImage.Format_RGB32)
+        w, h, bpl = img.width(), img.height(), img.bytesPerLine()
+        raw = bytes(img.constBits())[: img.sizeInBytes()]
+        try:
+            import numpy as np
+            px = np.frombuffer(raw, dtype=np.uint32).copy()
+            px[(px & 0x00FFFFFF) == 0x010001] = 0
+            empty = not px.any()
+            data = px.tobytes()
+        except ImportError:
             from PySide6.QtGui import qRgb
             mask = img.createMaskFromColor(qRgb(1, 0, 1), Qt.MaskOutColor).convertToFormat(QImage.Format_Grayscale8)
             img = img.convertToFormat(QImage.Format_ARGB32)
             img.setAlphaChannel(mask)
-            img = img.convertToFormat(QImage.Format_ARGB32_Premultiplied)   # = BGRA prémultiplié
-            osd = getattr(self, "osd", None)
-            if osd and (img.width(), img.height()) != osd:        # interface dessinée en 1080p, écran en 720p
-                img = img.scaled(osd[0], osd[1], Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+            img = img.convertToFormat(QImage.Format_ARGB32_Premultiplied)
             data = bytes(img.constBits())[: img.sizeInBytes()]
-            sig = zlib.crc32(data)
-            if sig == self.last:                # rien n'a changé à l'écran : mpv n'a rien à refaire
-                return
-            self.last = sig
-            if data.count(0) == len(data):      # interface entièrement transparente (lecture sans bandeau)
-                if self.shown:
-                    self.player.mpv.command("overlay-remove", 0)
-                    self.shown = False
-                return
-            path = self.paths[self.n % 2]
-            self.n += 1
-            with open(path, "wb") as f:
-                f.write(data)
-            self.player.mpv.command("overlay-add", 0, 0, 0, path, 0, "bgra", img.width(), img.height(),
-                                    img.bytesPerLine())
-            self.shown = True
-            self.pushes = getattr(self, "pushes", 0) + 1
-            cost = time.monotonic() - t0
-            lag = time.monotonic() - LAST_KEY[0]
-            first = LAST_KEY[0] != getattr(self, "_seen_key", None)
-            self._seen_key = LAST_KEY[0]
-            if cost > 0.25 or (first and 0.6 < lag < 10):
-                print("interface → écran : image %.0f ms, %.1f s après la dernière touche" % (cost * 1000, lag), flush=True)
-        except Exception as e:
-            print("interface → mpv :", e, flush=True)
-
+            empty = data.count(0) == len(data)
+        sig = zlib.crc32(data)
+        if sig == self.last:                    # rien n'a changé à l'écran : mpv n'a rien à refaire
+            return
+        self.last = sig
+        if empty:                               # interface entièrement transparente (lecture sans bandeau)
+            if self.shown:
+                mpv.command("overlay-remove", 0)
+                self.shown = False
+            return
+        path = self.paths[self.n % 2]
+        self.n += 1
+        with open(path, "wb") as f:
+            f.write(data)
+        mpv.command("overlay-add", 0, 0, 0, path, 0, "bgra", w, h, bpl)
+        self.shown = True
+        self.pushes = getattr(self, "pushes", 0) + 1
+        cost = time.monotonic() - t0
+        lag = time.monotonic() - LAST_KEY[0]
+        first = LAST_KEY[0] != getattr(self, "_seen_key", None)
+        self._seen_key = LAST_KEY[0]
+        if cost > 0.25 or (first and 0.6 < lag < 10):
+            print("interface → écran : image %.0f ms (capture %.0f ms), %.1f s après la dernière touche" % (
+                cost * 1000, getattr(self, "_grab_ms", 0), lag), flush=True)
 
 LAST_KEY = [0.0]
 
