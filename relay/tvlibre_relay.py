@@ -3983,14 +3983,26 @@ def direct_bypass():
             h = urllib.parse.urlparse(su).hostname
             if h:
                 hosts.add(h)
-    nets = set()
+    nets, pins = set(), {}
     for h in hosts:
-        try:
-            for ai in socket.getaddrinfo(h, 443, socket.AF_INET):
-                a = ai[4][0].split(".")
-                nets.add("%s.%s.%s.0/24" % tuple(a[:3]))
-        except Exception:
-            pass
+        ips = []
+        for srv in _resolvers():                       # (réponse fraîche, sans passer par /etc/hosts)
+            try:
+                ips = _dns_query(h, srv)
+                if ips:
+                    break
+            except Exception:
+                continue
+        if not ips:
+            try:
+                ips = [ai[4][0] for ai in socket.getaddrinfo(h, 443, socket.AF_INET)]
+            except Exception:
+                ips = []
+        for ip in ips:
+            nets.add("%s.%s.%s.0/24" % tuple(ip.split(".")[:3]))
+        if ips:
+            pins[h] = ips[0]
+    pin_direct_hosts(pins)
     try:
         done = set(open(DIRECT_NETS_FILE).read().split())
     except OSError:
@@ -4002,6 +4014,31 @@ def direct_bypass():
         with open(DIRECT_NETS_FILE, "w") as f:
             f.write("\n".join(sorted(done | nets)) + "\n")
         log("hors VPN (diffuseurs qui refusent les VPN, comme sur le téléphone) : %s pour %s" % (", ".join(new), ", ".join(sorted(hosts))))
+
+
+DIRECT_MARK = "# tvlibre-hors-vpn"
+
+
+def pin_direct_hosts(pins):
+    """Adresses de Netplus gardées dans /etc/hosts : le trafic Netplus passe déjà hors VPN, mais son nom était
+    encore cherché par le DNS du VPN, si bien qu'une panne du VPN coupait aussi Netplus (07/12 : « Failed to
+    resolve hostname cache1a.netplus.ch »). Mises à jour quand le DNS répond ; la dernière adresse connue reste
+    sinon."""
+    if not pins:
+        return
+    try:
+        cur = open("/etc/hosts").read()
+        keep = [l for l in cur.splitlines() if DIRECT_MARK not in l]
+        old = {l.split()[1]: l.split()[0] for l in cur.splitlines() if DIRECT_MARK in l and len(l.split()) >= 2}
+        old.update(pins)
+        new = "\n".join(keep + ["%s %s %s" % (ip, h, DIRECT_MARK) for h, ip in sorted(old.items())]) + "\n"
+        if new != cur:
+            with open("/etc/hosts.tvlibre-d", "w") as f:
+                f.write(new)
+            os.replace("/etc/hosts.tvlibre-d", "/etc/hosts")
+            log("hors VPN : adresses gardées pour %s" % ", ".join(sorted(pins)))
+    except Exception as e:
+        log("hors VPN : adresses non gardées :", e)
 
 
 def direct_bypass_loop():
