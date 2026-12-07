@@ -50,6 +50,7 @@ Window {
     property string noticeText: ""
     function openMovie(it) { detailItem = it; detailInfo = ({}); detailBtn = 0; area = "detail"; catalog.requestInfo(it.id) }
     property var openSeries: null
+    property string returnArea: ""          // fiche d'où la lecture a été lancée (« detail », « episodes »)
     // Images (logos, affiches) qui n'ont pas pu se charger (VPN encore en connexion au démarrage…) : redemandées
     // toutes les 30 s ; le suffixe « #rN » change l'adresse vue par le cache sans changer la requête
     property int imgEpoch: 0
@@ -144,8 +145,11 @@ Window {
         function onMireRequest() { player.playTest(); mode = "vod"; showBanner() }
         function onSearchRequest(q) {
             catalog.search(q)
+            // recherche effacée : rien d'autre ne change (avant, elle arrêtait le film en cours, 07/12)
+            if (q.length === 0) { if (mode === "menu" && page === 5) { rowIndex = 0; area = "rail" } return }
             if (player.playing && player.item.kind !== "live") player.stop()
-            mode = "menu"; page = 5; rowIndex = 0; area = (q.length > 0 && catalog.searchRows.length && catalog.searchRows[0].items.length) ? "rows" : "rail"
+            detailItem = null; openSeries = null; returnArea = ""
+            mode = "menu"; page = 5; rowIndex = 0; area = (catalog.searchRows.length && catalog.searchRows[0].items.length) ? "rows" : "rail"
         }
     }
 
@@ -247,7 +251,14 @@ Window {
         else if (k === "up") showBanner()
         else if (k === "back" || k === "menu") {
             // le menu revient tout de suite ; l'arrêt du flux suit sans bloquer (serveur muet…)
-            tracksOpen = false; mode = "menu"; area = page === 0 ? "rail" : backArea
+            tracksOpen = false; mode = "menu"
+            if (k === "menu") returnArea = ""          // (Menu : rail des sections, comme dans les menus)
+            // film ou épisode lancé depuis sa fiche : retour sur la fiche (07/12 : depuis la recherche, on retombait
+            // dans la recherche) ; un second Retour ramène là d'où la fiche avait été ouverte
+            if (returnArea === "detail" && detailItem) area = "detail"
+            else if (returnArea === "episodes" && openSeries) area = "episodes"
+            else area = page === 0 ? "rail" : backArea
+            returnArea = ""
             Qt.callLater(player.stop)
         }
     }
@@ -259,7 +270,8 @@ Window {
             if (k === "left") detailBtn = 0
             else if (k === "right") detailBtn = 1
             else if (k === "ok" || k === "play") {
-                if (detailBtn === 0) { var it = detailItem; area = backArea; detailItem = null; player.play(it); mode = "vod"; showBanner() }
+                // la fiche reste ouverte derrière la lecture : Retour y ramène (synopsis, Lire), d'où qu'on soit venu
+                if (detailBtn === 0) { returnArea = "detail"; player.play(detailItem); mode = "vod"; showBanner() }
                 else catalog.download(detailItem)
             }
             else if (k === "back") { area = backArea; detailItem = null }
@@ -268,7 +280,7 @@ Window {
         if (area === "episodes") {
             if (k === "up") epIndex = Math.max(0, epIndex - 1)
             else if (k === "down") epIndex = Math.min(seriesEpisodes.length - 1, epIndex + 1)
-            else if (k === "ok" && seriesEpisodes.length) { player.play(seriesEpisodes[epIndex]); mode = "vod"; showBanner() }
+            else if (k === "ok" && seriesEpisodes.length) { returnArea = "episodes"; player.play(seriesEpisodes[epIndex]); mode = "vod"; showBanner() }
             else if (k === "back" || k === "left") { openSeries = null; area = backArea }
             return
         }
