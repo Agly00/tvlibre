@@ -1905,6 +1905,7 @@ class Player(QObject):
     ses téléchargements de fond se mettent en pause pendant qu'on regarde."""
     changed = Signal()
     tick = Signal()
+    progressSaved = Signal()       # lecture arrêtée et notée : la rangée « En cours » est recalculée (09/12)
 
     def __init__(self, xt, demo=False):
         super().__init__()
@@ -2022,6 +2023,9 @@ class Player(QObject):
             if w and 60 < w.get("pos", 0) < w.get("dur", 1) * 0.95:
                 start = w["pos"] - 5
         url = self._url(it)
+        if it["kind"] in ("movie", "episode", "replay"):
+            print("lecture : %s « %s » (%s)%s" % (it["kind"], it.get("name", ""), it.get("id", ""),
+                  " reprise à %d:%02d" % (start // 60, start % 60) if start else " depuis le début"), flush=True)
         PROBE.begin(it, start, url or "")
         if url and self.external and it["kind"] in ("movie", "episode"):
             # Films et séries par l'intermédiaire local (réserve en avance, une seule connexion, reprise exacte)
@@ -2871,6 +2875,9 @@ class Player(QObject):
         it = self._item
         if it and it.get("kind") in ("movie", "episode") and self._dur > 0 and self._pos > 5:
             WATCH.save(it["kind"] + ":" + it["id"], {"kind": it["kind"], "item": it, "pos": self._pos, "dur": self._dur, "t": time.time()})
+            print("arrêt : %s « %s » à %d:%02d sur %d:%02d" % (it["kind"], it.get("name", ""), self._pos // 60, self._pos % 60,
+                                                             self._dur // 60, self._dur % 60), flush=True)
+            self.progressSaved.emit()
         if self.mpv:
             # sans attendre mpv (serveur muet, mpv occupé : le retour au menu ne doit jamais rester bloqué)
             self.mpv.send(["set_property", "mute", True])
@@ -3342,7 +3349,7 @@ def serve_remote(remote, player, port=8091):
             if u.path == "/parcours" and q.get("n"):
                 remote.browseRequest.emit(q["n"])
                 return self.reply(200, {"ok": True})
-            if u.path == "/key" and q.get("k") in ("up", "down", "left", "right", "ok", "back", "play", "menu", "chup", "chdown"):
+            if u.path == "/key" and q.get("k") in ("up", "down", "left", "right", "ok", "back", "play", "menu", "chup", "chdown", "hold"):
                 LAST_KEY[0] = time.monotonic()
                 if q["k"] in ("back", "menu"):
                     ESCAPE_KEY[0] = time.monotonic()
@@ -3449,6 +3456,7 @@ def main():
         xt = Xtream(cfg["server"], cfg["username"], cfg["password"])
     catalog = Catalog(xt, demo=args.demo, fallback=cfg.get("fallback", []) if not args.demo else ())
     player = Player(xt, demo=args.demo)
+    player.progressSaved.connect(catalog.changed)
     remote = Remote()
     remote.player = player
     remote.catalog = catalog                     # (messages de panne envoyés par le relais)

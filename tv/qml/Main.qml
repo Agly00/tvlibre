@@ -48,19 +48,46 @@ Window {
     property var detailInfo: ({})
     property int detailBtn: 0
     property string noticeText: ""
-    function openMovie(it) { detailItem = it; detailInfo = ({}); detailBtn = 0; area = "detail"; catalog.requestInfo(it.id)
+    function openMovie(it) { console.log("fiche film : " + it.name + " (" + it.id + ")")
+                             detailItem = it; detailInfo = ({}); detailBtn = 0; area = "detail"; catalog.requestInfo(it.id)
                              detailResume = catalog.resumeOf("movie", String(it.id)) }
-    // Film déjà commencé : « Reprendre à … », « Depuis le début », et de quoi retirer l'étiquette « En cours » (08/12)
+    // Film déjà commencé : « Reprendre à … », « Depuis le début » (08/12). Retirer d'« En cours » : appui long sur
+    // l'affiche dans la rangée (09/12), plus sur la fiche.
     property var detailResume: ({})
     property var detailButtons: detailResume.pos
         ? [{k: "resume", t: "▶  Reprendre à " + detailResume.label}, {k: "start", t: "↺  Depuis le début"},
-           {k: "dl", t: "⬇  Télécharger"}, {k: "forget", t: "✕  Retirer d'En cours"}]
+           {k: "dl", t: "⬇  Télécharger"}]
         : [{k: "play", t: "▶  Lire"}, {k: "dl", t: "⬇  Télécharger"}]
     // (position relue au retour sur la fiche, une fois la lecture arrêtée et notée)
     Timer { id: resumeRefresh; interval: 1500; onTriggered: if (detailItem && area === "detail") detailResume = catalog.resumeOf("movie", String(detailItem.id)) }
     onAreaChanged: if (area === "detail" && detailItem) resumeRefresh.restart()
     property bool seriesForgetFocus: false
-    property var openSeries: null
+    // Appui long (pavé du téléphone) sur une affiche d'« En cours » : fenêtre Retirer / Annuler sur l'affiche
+    property var holdItem: null
+    property int holdBtn: 0
+    // La rangée « En cours » change à l'arrêt d'une lecture : la sélection reste sur la même affiche (09/12 : elle
+    // restait à la même place, l'affiche arrivée en tête se retrouvait sous le curseur)
+    property var rowsPrev: []
+    property int rowsPrevPage: -1
+    onRowsChanged: {
+        if (rowsPrevPage === page && rowsPrev.length) {
+            var o = {}, ri = rowIndex
+            var curTitle = rowsPrev[rowIndex] ? rowsPrev[rowIndex].title : ""
+            for (var i = 0; i < rows.length; i++) {
+                var j = -1
+                for (var q = 0; q < rowsPrev.length; q++) if (rowsPrev[q].title === rows[i].title) { j = q; break }
+                if (j < 0) { o[i] = 0; continue }
+                if (rows[i].title === curTitle) ri = i
+                var old = rowsPrev[j].items[col(j)], idx = -1
+                if (old) for (var x = 0; x < rows[i].items.length; x++)
+                    if (String(rows[i].items[x].id) === String(old.id) && rows[i].items[x].kind === old.kind) { idx = x; break }
+                o[i] = idx >= 0 ? idx : Math.max(0, Math.min(col(j), rows[i].items.length - 1))
+            }
+            colIndex = o
+            rowIndex = Math.max(0, Math.min(ri, rows.length - 1))
+        }
+        rowsPrev = rows; rowsPrevPage = page
+    }    property var openSeries: null
     property string returnArea: ""          // fiche d'où la lecture a été lancée (« detail », « episodes »)
     // Images (logos, affiches) qui n'ont pas pu se charger (VPN encore en connexion au démarrage…) : redemandées
     // toutes les 30 s ; le suffixe « #rN » change l'adresse vue par le cache sans changer la requête
@@ -399,25 +426,12 @@ Window {
                     var it0 = Object.assign({}, detailItem); it0._from_start = true
                     returnArea = "detail"; player.play(it0); mode = "vod"; showBanner()
                 }
-                else if (b === "forget") {
-                    catalog.forgetProgress("movie", String(detailItem.id)); detailResume = ({}); detailBtn = 0
-                    showToast("Retiré d'En cours")
-                }
                 else catalog.download(detailItem)
             }
             else if (k === "back") { area = backArea; detailItem = null }
             return
         }
         if (area === "episodes") {
-            // bouton « Retirer d'En cours » au-dessus de la liste (▲ depuis le premier épisode)
-            if (seriesForgetFocus) {
-                if (k === "ok" && openSeries) {
-                    catalog.forgetProgress("series", String(openSeries.id)); seriesResumeEp = ({}); seriesForgetFocus = false
-                    showToast("Série retirée d'En cours")
-                } else if (k === "down" || k === "back") seriesForgetFocus = false
-                return
-            }
-            if (k === "up" && epIndex === 0 && seriesResumeEp.id) { seriesForgetFocus = true; return }
             if (k === "up") epIndex = Math.max(0, epIndex - 1)
             else if (k === "down") epIndex = Math.min(seriesEpisodes.length - 1, epIndex + 1)
             else if (k === "ok" && seriesEpisodes.length) { returnArea = "episodes"; player.play(seriesEpisodes[epIndex]); mode = "vod"; showBanner() }
@@ -473,6 +487,25 @@ Window {
         if (area === "rows") {
             var r = rows[rowIndex]
             if (!r) { area = "rail"; return }
+            if (holdItem) {                       // fenêtre Retirer / Annuler ouverte sur l'affiche
+                if (k === "up" || k === "down" || k === "left" || k === "right") holdBtn = 1 - holdBtn
+                else if (k === "ok") {
+                    if (holdBtn === 0) {
+                        var hk = holdItem.kind === "series" ? "series" : "movie"
+                        console.log("retiré d'En cours : " + holdItem.name)
+                        catalog.forgetProgress(hk, String(holdItem.id))
+                        showToast((hk === "series" ? "Série" : "Film") + " retiré d'En cours")
+                    }
+                    holdItem = null
+                } else if (k === "back" || k === "hold") holdItem = null
+                return
+            }
+            if (k === "hold") {
+                var hi = r.items[col(rowIndex)]
+                if (r.title === "En cours" && hi) { holdItem = hi; holdBtn = 0 }
+                else showToast("Appui long : pour retirer une affiche de la rangée En cours")
+                return
+            }
             if (k === "left") { if (col(rowIndex) === 0) area = "rowtitle"; else setCol(rowIndex, col(rowIndex) - 1) }
             else if (k === "right") setCol(rowIndex, Math.min(r.items.length - 1, col(rowIndex) + 1))
             else if (k === "up") rowIndex = Math.max(0, rowIndex - 1)
@@ -782,6 +815,23 @@ Window {
                                         visible: (modelData.progress || 0) > 0
                                         anchors.bottom: parent.bottom; height: 8; width: parent.width * (modelData.progress || 0); color: accent
                                     }
+                                    // appui long : Retirer d'En cours / Annuler, validé au pavé
+                                    Rectangle {
+                                        visible: sel && holdItem !== null && String(holdItem.id) === String(modelData.id)
+                                        anchors.fill: parent; color: "#e0101014"
+                                        Column {
+                                            anchors.centerIn: parent; spacing: 14
+                                            Repeater {
+                                                model: ["✕  Retirer", "Annuler"]
+                                                Rectangle {
+                                                    width: 180; height: 58; radius: 12
+                                                    color: holdBtn === index ? "white" : "#2c2c33"
+                                                    Text { anchors.centerIn: parent; text: modelData; font.pixelSize: 24; font.weight: Font.DemiBold
+                                                           color: holdBtn === index ? "#111" : "white" }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                                 Text {
                                     y: 350; width: 220; elide: Text.ElideRight; text: modelData.name
@@ -938,13 +988,6 @@ Window {
                            color: dim; font.pixelSize: 24 }
                     Text { width: parent.width; text: seriesInfo.plot || "Pas de résumé."; color: fg; font.pixelSize: 24
                            wrapMode: Text.WordWrap; maximumLineCount: 6; elide: Text.ElideRight; lineHeight: 1.15 }
-                    Rectangle {
-                        visible: !!seriesResumeEp.id
-                        width: forgetTxt.implicitWidth + 40; height: 52; radius: 12
-                        color: seriesForgetFocus ? "white" : "#2c2c33"
-                        Text { id: forgetTxt; anchors.centerIn: parent; text: "✕  Retirer d'En cours" + (seriesForgetFocus ? "" : "   (▲)")
-                               color: seriesForgetFocus ? "#111" : "white"; font.pixelSize: 22; font.weight: Font.DemiBold }
-                    }
                     Text { visible: !!seriesResumeEp.id; color: accent; font.pixelSize: 24; font.weight: Font.DemiBold
                            text: "▶  Reprendre S" + seriesResumeEp.season + " É" + seriesResumeEp.episode + "  " + (seriesResumeEp.name || "")
                                  + "  (" + Math.round((seriesResumeEp.progress || 0) * 100) + " %)" }
