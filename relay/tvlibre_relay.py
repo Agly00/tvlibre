@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import http.client, urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.24.19"
+VERSION = "1.24.20"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -2554,6 +2554,12 @@ def survival_setup():
     except Exception as e:
         log("survie : réglages Wi-Fi impossibles :", e)
     sh(["iw", "dev", "wlan0", "set", "power_save", "off"])
+    # numpy pour l'app télé (préparation des images de menu plus rapide ; alignement par le son) : installé une fois
+    if subprocess.run(["python3", "-c", "import numpy"], capture_output=True).returncode != 0:
+        log("survie : installation de numpy pour l'app télé…")
+        r = subprocess.run(["apt-get", "install", "-y", "-q", "python3-numpy"], capture_output=True, timeout=900,
+                           env=dict(os.environ, DEBIAN_FRONTEND="noninteractive"))
+        log("survie : numpy %s" % ("installé" if r.returncode == 0 else "non installé : " + r.stderr.decode()[-200:]))
 
 
 def _wifi_stalls():
@@ -3796,6 +3802,25 @@ class DiagMailbox:
                     out.append("%s : ÉCHEC après %.1f s (%s)" % (host, time.time() - t0, mask_secrets(str(e))[:150]))
             out.append("VPN : " + (sh(["nordvpn", "status"], timeout=20) or "?").split("\n")[0])
             return "\n".join(out)
+        if a == "synchro_caraibes":
+            # test de synchronisation du bouquet Canal+ Caraïbes avec la métropole (télé à l'arrêt, ~50 s par chaîne)
+            try:
+                r = urllib.request.urlopen("http://127.0.0.1:8091/synchro/lancer", timeout=10).read().decode()
+            except urllib.error.HTTPError as e:
+                r = e.read().decode("utf-8", "replace")
+            except Exception as e:
+                r = "lancement impossible : %s" % e
+            return "test lancé : %s (résultat avec l'action synchro_resultat)" % r
+        if a == "synchro_resultat":
+            try:
+                d = json.loads(urllib.request.urlopen("http://127.0.0.1:8091/synchro", timeout=10).read())
+            except Exception as e:
+                return "résultat indisponible : %s" % e
+            lines = ["%s · %s" % (d.get("date", ""), d.get("bilan", ""))]
+            lines += ["%s : %s (corrélation %s)" % (c["chaine"], c["verdict"], c.get("correlation", "-")) for c in d.get("chaines", [])]
+            if d.get("interrompu"):
+                lines.append("interrompu : " + d["interrompu"])
+            return "\n".join(lines)
         if a == "grille":
             try:
                 d = json.loads(urllib.request.urlopen("http://127.0.0.1:8091/grille", timeout=10).read())

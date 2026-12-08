@@ -199,6 +199,49 @@ Window {
         menuKey(k)
     }
 
+    // ------------------------------------------------ télécommande adaptative du téléphone
+    // Ce que la télé montre, envoyé au téléphone à chaque changement : il affiche les commandes utiles à cet écran
+    property var phoneCtx: {
+        epgTick
+        var c = {mode: mode, page: page, area: area, maj: remote.updateReady, veille: remote.standby}
+        if (openSeries && (area === "episodes" || (mode === "vod" && returnArea === "episodes"))) {
+            var eps = []
+            for (var i = 0; i < seriesEpisodes.length; i++) {
+                var e = seriesEpisodes[i]
+                eps.push({titre: String(e.title || e.name || ""), saison: String(e.season || ""), ep: String(e.episode || "")})
+            }
+            c.serie = {nom: openSeries.name || "", episodes: eps, index: epIndex, chargement: seriesLoading}
+        }
+        if (detailItem && area === "detail") c.fiche = {nom: detailItem.name || ""}
+        if (mode === "live" && liveList.length) {
+            var ch = liveList[liveIndex] || {}, g = epg(ch.id || "")
+            var v = []
+            for (var d = -3; d <= 3; d++) {
+                var j = (liveIndex + d + liveList.length) % liveList.length
+                if (liveList.length < 7 && d !== 0 && Math.abs(d) > Math.floor(liveList.length / 2)) continue
+                var cj = liveList[j] || {}
+                v.push({index: j, nom: cj.name || "", num: String(cj.num || ""), maintenant: epg(cj.id || "").now || "", actuelle: d === 0})
+            }
+            c.direct = {nom: ch.name || "", num: String(ch.num || ""), maintenant: g.now || "", ensuite: g.next || "",
+                        debut: g.start || "", fin: g.end || "", voisines: v}
+        }
+        return c
+    }
+    onPhoneCtxChanged: remote.setContext(phoneCtx)
+    Connections {
+        target: remote
+        function onEpisodeRequest(i) {
+            if (!openSeries || i < 0 || i >= seriesEpisodes.length) return
+            epIndex = i; returnArea = "episodes"
+            if (area !== "episodes") area = "episodes"
+            player.play(seriesEpisodes[i]); mode = "vod"; showBanner()
+        }
+        function onZapRequest(i) {
+            if (!liveList.length || i < 0 || i >= liveList.length) return
+            playLive(liveList, i)
+        }
+    }
+
     function playLive(list, i) {
         liveList = list; liveIndex = i
         player.play(list[i]); mode = "live"; showBanner()

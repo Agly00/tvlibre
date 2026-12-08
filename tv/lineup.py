@@ -132,20 +132,26 @@ def is_reunion(c):
     return "reunion" in t or re.search(r"(^|[^0-9])974([^0-9]|$)", t) is not None or re.match(r"^[^a-z0-9]*re([^a-z0-9]|$)", g) is not None
 
 
-def build(channels, excluded=(), moved=None, merged=None):
+STANDARD_KEYS = {x.rstrip("*") for b in DEF["main"] + DEF["after_themes"] for e in b["channels"] for x in e["keys"]}
+
+
+def build(channels, excluded=(), moved=None, merged=None, car_ok=None):
     """channels : dicts {name, country, xtream (bool), ...} → [(id, titre, [chaîne de la grille avec 'streams'])]
     excluded : chaînes (« tnt/TF1 », « theme/<clé> ») et sections (« section/<id> ») retirées, communes avec l'iPhone"""
     excluded = set(excluded)
     blocks = DEF["main"] + DEF["after_themes"]
     slots, themed, order = {}, {}, {}
     # versions Réunion en dernier : seulement en secours, après les flux de métropole
+    # Canal+ Caraïbes : fusionné avec la chaîne standard seulement si le test de synchronisation (même image au même
+    # moment que la métropole, mesuré par le son) l'a prouvé pour cette chaîne ; sinon gardé à part (08/12)
+    car_ok = set(car_ok or ())
     rank = lambda c: 2 if is_reunion(c) else (1 if is_caribbean(c) else 0)
     for c in sorted(channels, key=rank):
         if shifted(c["name"]) or is_event(c):
             continue
         k, cc = key(c["name"]), c.get("country", "other")
         placed = False
-        for b in blocks:
+        for b in ([] if is_caribbean(c) and k not in car_ok else blocks):
             if cc not in b["countries"]:
                 continue
             for i, e in enumerate(b["channels"]):
@@ -166,11 +172,13 @@ def build(channels, excluded=(), moved=None, merged=None):
         for g in DEF["themes"]["groups"]:
             if any(m == "" or m in t for m in g["match"]):
                 d = themed.setdefault(g["title"], {})
-                if k not in d:
-                    d[k] = {"name": display(c["name"]), "logo": c.get("logo", ""), "streams": [], "section": g["title"],
-                            "gid": "theme/" + k}
-                    order.setdefault(g["title"], []).append(k)
-                d[k]["streams"].append(c)
+                car = is_caribbean(c)
+                dk = ("car:" + k) if car else k             # (version Caraïbes non vérifiée : chaîne à part)
+                if dk not in d:
+                    d[dk] = {"name": display(c["name"]) + (" (Caraïbes)" if car and k in STANDARD_KEYS else ""),
+                             "logo": c.get("logo", ""), "streams": [], "section": g["title"], "gid": "theme/" + dk}
+                    order.setdefault(g["title"], []).append(dk)
+                d[dk]["streams"].append(c)
                 break
 
     def ordered(ch):

@@ -14,6 +14,7 @@ import argparse
 import hashlib
 import json
 import soundalign
+import synccheck
 import os
 import random
 import re
@@ -106,9 +107,19 @@ def excluded():
     return grille()["excluded"]
 
 
+CARAIBES = os.path.join(DATA, "caraibes.json")     # résultat du test de synchronisation du bouquet Caraïbes
+
+
+def car_ok():
+    try:
+        return set(json.load(open(CARAIBES)).get("synchrones") or [])
+    except Exception:
+        return set()
+
+
 def build_lineup(flat):
     g = grille()
-    return lineup.build(flat, g["excluded"], g["moved"], g["merged"])
+    return lineup.build(flat, g["excluded"], g["moved"], g["merged"], car_ok())
 
 
 # Logos gardés une fois pour toutes sur le Pi (téléchargés par le relais, au besoin une seule fois hors VPN :
@@ -169,7 +180,8 @@ class Catalog(QObject):
     changed = Signal()
     epgReady = Signal(str)
     status = Signal(str)
-    episodesReady = Signal(str, "QVariantList", str)   # (série, épisodes, erreur) : chargés hors de l'interface
+    episodesReady = Signal(str, "QVariantList", str)
+    regroupRequest = Signal()   # (série, épisodes, erreur) : chargés hors de l'interface
     infoReady = Signal(str, "QVariantMap")      # fiche d'un film (synopsis…), demandée à l'ouverture de la fiche
     notice = Signal(str)                        # message court à l'écran (téléchargement ajouté…)
 
@@ -219,6 +231,7 @@ class Catalog(QObject):
 
     def __init__(self, xt, demo=False, fallback=()):
         super().__init__()
+        self.regroupRequest.connect(self.reapply)
         self.xt, self.demo = xt, demo
         self.fallback = list(fallback)
         self._groups, self._channels, self._flat = [], {}, []
@@ -374,6 +387,36 @@ class Catalog(QObject):
             self._groups.append({"id": str(gi), "name": title, "count": len(lst)})
         self.changed.emit()
 
+    # -- test de synchronisation Canal+ Caraïbes / métropole (lancé par la boîte aux lettres, télé à l'arrêt) --
+    def sync_pairs(self):
+        raw = getattr(self, "_raw", None) or []
+        np = {}
+        for c in raw:
+            if c.get("url") and "netplus" in c["url"].lower():
+                np.setdefault(lineup.key(c["name"]), c["url"])
+        pairs, seen = [], set()
+        for c in raw:
+            k = lineup.key(c["name"])
+            if lineup.is_caribbean(c) and k in np and k not in seen and self.xt:
+                seen.add(k)
+                pairs.append((k, lineup.display(c["name"]), np[k], self.xt.live_url(c["id"])))
+        return pairs[:8]
+
+    def run_sync_check(self, busy):
+        pairs = self.sync_pairs()
+        if not pairs:
+            rep = {"date": time.strftime("%d/%m %H:%M"), "bilan": "aucune chaîne à la fois Caraïbes et Netplus", "chaines": [],
+                   "synchrones": []}
+        else:
+            rep = synccheck.run(pairs, UA, busy, log=lambda m: print(m, flush=True))
+        try:
+            os.makedirs(DATA, exist_ok=True)
+            json.dump(rep, open(CARAIBES, "w"), ensure_ascii=False)
+        except OSError:
+            pass
+        self.regroupRequest.emit()                 # (grille refaite sur le fil de l'interface)
+        return rep
+
     def reapply(self):
         """Chaînes retirées depuis l'iPhone : grille refaite sans recharger le serveur"""
         if getattr(self, "_raw", None) is not None:
@@ -470,15 +513,32 @@ class Catalog(QObject):
     def _load_epg(self, sid):
         import base64
         try:
-            d = self.xt.api("get_short_epg", stream_id=sid, limit=2)
+            d = self.xt.api("get_short_epg", stream_id=sid, limit=6)
             lst = d.get("epg_listings", []) if isinstance(d, dict) else []
             def title(e):
                 try:
                     return base64.b64decode(e.get("title", "")).decode("utf-8", "replace")
                 except Exception:
                     return e.get("title", "")
-            now = lst[0] if lst else {}
-            out = {"now": title(now) if now else "", "next": title(lst[1]) if len(lst) > 1 else ""}
+            # L'émission en cours est celle dont l'horaire contient l'heure actuelle (08/12 : la première de la
+            # liste était prise d'office ; le serveur renvoie parfois l'émission précédente en tête, d'où un titre
+            # qui ne correspondait pas à l'image sur plusieurs chaînes)
+            def ts(e, k):
+                try:
+                    return int(e.get(k) or 0)
+                except (TypeError, ValueError):
+                    return 0
+            lst = sorted(lst, key=lambda e: ts(e, "start_timestamp"))
+            t_now = time.time()
+            i = next((j for j, e in enumerate(lst) if ts(e, "start_timestamp") <= t_now < ts(e, "stop_timestamp")), None)
+            if i is None and lst:
+                first = lst[0]
+                print("guide : aucune émission en cours pour %s (première à %+.0f min) : guide décalé ?" % (
+                    sid, (ts(first, "start_timestamp") - t_now) / 60), flush=True)
+                i = next((j for j, e in enumerate(lst) if ts(e, "start_timestamp") > t_now), len(lst) - 1)
+            now = lst[i] if lst else {}
+            nxt = lst[i + 1] if lst and i + 1 < len(lst) else {}
+            out = {"now": title(now) if now else "", "next": title(nxt) if nxt else ""}
             if now.get("start_timestamp"):
                 a, b = int(now["start_timestamp"]), int(now["stop_timestamp"])
                 out.update(start=time.strftime("%H:%M", time.localtime(a)), end=time.strftime("%H:%M", time.localtime(b)),
@@ -2615,14 +2675,42 @@ class Player(QObject):
             k, lag, c = found
             # ce morceau (nouvelle, à n0 + k) = ancienne à t0 + lag ; dernière image vue = ancienne fin
             target = n0 + k / soundalign.RATE + (a["end"] - (a["t0"] + lag / soundalign.RATE))
-            if self.mpv:
-                self.mpv.send(["set_property", "speed", 1.0])
-                self.mpv.send(["seek", target, "absolute+exact"])
-            time.sleep(0.6)
-            self._align_finish(a, "repris à la dernière image vue (écart mesuré %.1f s, corrélation %.2f)"
-                               % (target - n0, c))
+            ok, why = self._align_verify(a, target)
+            if ok:
+                self._align_finish(a, "repris à la dernière image vue (corrélation %.2f, contrôle %s)" % (c, why))
+            else:
+                if self.mpv:
+                    self.mpv.send(["seek", 100, "absolute-percent"])   # (retour au direct, comme avant)
+                self._align_finish(a, "contrôle du saut négatif (%s) : reprise en direct" % why)
             return
         self._align_finish(a, "pas de correspondance (corrélation %.2f) : reprise en direct" % a.get("c", 0))
+
+    def _align_verify(self, a, target):
+        """Saut 4 s avant la cible, relu en accéléré : ces 4 s doivent être les 4 dernières vues sur l'ancienne
+        source. Sinon le saut a échoué (réserve trop courte, serveur) : on ne reprend jamais au mauvais endroit."""
+        if not self.mpv:
+            return False, "pas de lecteur"
+        try:
+            os.remove(soundalign.ENV_FILE)
+        except OSError:
+            pass
+        self.mpv.send(["seek", target - 4, "absolute+exact"])
+        t0 = time.time()
+        while time.time() - t0 < 6:
+            time.sleep(0.3)
+            env = [x for x in soundalign.read_env() if x[0] >= target - 4.2]
+            if env and env[-1][0] >= target:
+                break
+        else:
+            return False, "pas de son après le saut"
+        _, mine = soundalign.grid([x for x in env if x[0] <= target + 0.05], None)
+        tail = a["old"][-len(mine):] if mine else []
+        if len(mine) < soundalign.RATE * 3 or len(tail) != len(mine):
+            return False, "trop peu de son relu"
+        za, zb = soundalign._z(mine), soundalign._z(tail)
+        c = sum(p * q for p, q in zip(za, zb)) / len(za)
+        self.mpv.send(["set_property", "speed", 1.0])
+        return c >= 0.7, "%.2f" % c
 
     @Slot()
     def playTest(self):
@@ -2836,10 +2924,20 @@ def register_video_item():
 # ---------------------------------------------------------------- télécommande par l'iPhone
 
 class Remote(QObject):
+    _ctx = {}
+
+    @Slot("QVariantMap")
+    def setContext(self, ctx):
+        """Écran affiché sur la télé (poussé par l'interface à chaque changement), lu par le téléphone"""
+        self._ctx = dict(ctx or {})
+
     key = Signal(str)
     reload = Signal()
     playRequest = Signal("QVariantMap")
     searchRequest = Signal(str)
+    # télécommande adaptative du téléphone : ce que la télé montre, et les commandes propres à chaque écran
+    episodeRequest = Signal(int)
+    zapRequest = Signal(int)
     mireRequest = Signal()
     stopRequest = Signal()
     standbyChanged = Signal()
@@ -3049,6 +3147,27 @@ def serve_remote(remote, player, port=8091):
                 if n and cat is not None:
                     cat.changed.emit()
                 return self.reply(200, {"ok": True, "mis_a_jour": n})
+            if u.path == "/synchro/lancer":
+                cat = getattr(remote, "catalog", None)
+                if cat is None or player._playing:
+                    return self.reply(409, {"error": "télé en lecture : test remis à plus tard"})
+                if getattr(cat, "_sync_running", False):
+                    return self.reply(200, {"ok": True, "deja": True})
+                cat._sync_running = True
+
+                def job():
+                    try:
+                        cat.run_sync_check(lambda: player._playing)
+                    finally:
+                        cat._sync_running = False
+                threading.Thread(target=job, daemon=True).start()
+                return self.reply(200, {"ok": True, "duree_s": 50 * len(cat.sync_pairs())})
+            if u.path == "/synchro":
+                try:
+                    return self.reply(200, json.load(open(CARAIBES)))
+                except Exception:
+                    return self.reply(200, {"bilan": "pas encore de test" + (" (en cours)" if getattr(
+                        getattr(remote, "catalog", None), "_sync_running", False) else "")})
             if u.path == "/grille":
                 # grille affichée sur la télé (noms et nombre de flux, sans adresse ni identifiant), pour le tri
                 cat = getattr(remote, "catalog", None)
@@ -3107,7 +3226,25 @@ def serve_remote(remote, player, port=8091):
                                         "since": getattr(player, "since", 0), "standby": remote.standby,
                                         "awake_since": remote.awake_since, "version": remote.version,
                                         "mise_a_jour_prete": remote._disk_version() not in ("", remote.version),
-                                        "reserve_film": _proxy_snapshot()})
+                                        "reserve_film": _proxy_snapshot(),
+                                        "ecran": remote._ctx, "pistes": player.tracks if player._playing else [],
+                                        "etat": {k: v for k, v in (player._vod_state or {}).items()
+                                                 if k in ("show", "title", "detail")}})
+            if u.path == "/piste" and q.get("type") in ("audio", "sub"):
+                player.selectTrack(q["type"], int(q.get("id") or 0))
+                return self.reply(200, {"ok": True})
+            if u.path == "/episode" and q.get("i", "").isdigit():
+                remote.episodeRequest.emit(int(q["i"]))
+                return self.reply(200, {"ok": True})
+            if u.path == "/zap" and q.get("i", "").lstrip("-").isdigit():
+                remote.zapRequest.emit(int(q["i"]))
+                return self.reply(200, {"ok": True})
+            if u.path == "/miseajour":
+                if q.get("maintenant") == "1":
+                    remote.key.emit("ok")                 # (fenêtre de mise à jour : OK installe)
+                else:
+                    remote.laterUpdate()
+                return self.reply(200, {"ok": True})
             if u.path == "/power":
                 # « Allumer » reçu moins de 10 s après « Veille » : ignoré (1/12 : un réveil arrivait 2 à 4 s après
                 # chaque veille et l'annulait avant la coupure du signal), noté dans la sonde avec son origine
