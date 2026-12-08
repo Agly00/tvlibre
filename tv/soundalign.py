@@ -8,8 +8,9 @@ nouvelle s'y placent. Calcul en Python pur (le Raspberry n'a pas toujours numpy)
 import math
 import os
 
-# Désactivé tant que le test de bout en bout (vrai lecteur, faux direct Netplus) ne reprend pas juste à chaque fois
-ENABLED = False
+# Validé le 08/12 sur un vrai lecteur et un faux direct Netplus : reprise à 0,00 / 0,00 / 0,05 s de la dernière image
+# vue, écran noir 2,6 à 7 s ; une fausse correspondance est refusée par le contrôle (reprise en direct, comme avant)
+ENABLED = True
 
 ENV_FILE = "/dev/shm/tvlibre-son.txt" if os.path.isdir("/dev/shm") else "/tmp/tvlibre-son.txt"
 RATE = 20.0                      # points d'empreinte par seconde (grille régulière)

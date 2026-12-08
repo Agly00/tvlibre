@@ -2294,6 +2294,11 @@ class Player(QObject):
                 last_move = self._t_load
             started = last_val is not None and any(x is not None for x in last_val)
             idle = now - last_move
+            try:
+                if os.path.getsize(soundalign.ENV_FILE) > 8_000_000 and not getattr(self, "_align", None):
+                    os.truncate(soundalign.ENV_FILE, 0)     # (empreinte du son : seules les dernières minutes servent)
+            except OSError:
+                pass
             st = it.get("streams") or []
             k = max(1, it.get("_tried", 1))
             if started and idle < 2 and st and k <= len(st):
@@ -2625,7 +2630,7 @@ class Player(QObject):
                 PROBE.event("recalage impossible", raison="nouvelle source sans réserve (direct seul)")
             it.pop("_back", None)
             return
-        it["_back"] = 7                                   # (≈ 7 morceaux de ~6 s)
+        it["_back"] = 6                                   # (≈ 6 morceaux de ~6 s)
         try:
             os.remove(soundalign.ENV_FILE)                # (la nouvelle source écrit dans un fichier neuf)
         except OSError:
@@ -2634,7 +2639,7 @@ class Player(QObject):
                        "mute": bool(self._vol.get("mute"))}
         if self.mpv:
             self.mpv.send(["set_property", "mute", True])
-            self.mpv.send(["set_property", "speed", 3.0])
+            self.mpv.send(["set_property", "speed", 4.0])
         threading.Thread(target=self._align_run, args=(self._align,), daemon=True).start()
 
     def _align_cancel(self):
@@ -2665,7 +2670,7 @@ class Player(QObject):
             w = int(self.ALIGN_MEASURE_S * soundalign.RATE)
             found = None
             for k in range(a.get("k", 0), len(new) - w + 1, int(2 * soundalign.RATE)):
-                lag, c = soundalign.locate(a["old"], new[k:k + w])
+                lag, c = soundalign.locate(a["old"], new[k:k + w], min_corr=0.75)
                 a["k"], a["c"] = k, c
                 if lag is not None:
                     found = (k, lag, c)
