@@ -2159,7 +2159,11 @@ class Player(QObject):
     # Direct : aucun blocage ne doit rester à l'écran. Surveillance hors de l'interface (mpv peut mettre des secondes
     # à répondre) : pas d'image 12 s après le lancement d'un flux, ou image figée 8 s en lecture → flux suivant de la
     # chaîne, sans attendre que le serveur coupe (Netplus en HLS qui boucle, serveur muet…). Fait seul, sans choix.
-    START_S, FROZEN_S = 12, 8
+    # Délais de changement de source (08/12, mesurés : première image en 2,1 s en moyenne, 2,9 s au pire) : 6 s sans
+    # première image, 4 s d'image figée (8 s si les données arrivent encore), tout de suite sur une erreur sans espoir
+    START_S, FROZEN_S, FROZEN_FED_S = 6, 4, 8
+    FATAL = re.compile(r"HTTP error 40[134]|Server returned 40[134]|resolve hostname|Connection refused|"
+                       r"Error when loading first segment|avformat_open_input\(\) failed|\b458\b")
 
     def _hdmi_modes_ok(self):
         import glob
@@ -2231,8 +2235,19 @@ class Player(QObject):
             if started and idle < 2 and st and k <= len(st):
                 FLUX_OK.mark(it.get("gid") or it.get("name", ""), st[k - 1])
             self._live_st = self._live_state(it, started, idle, now)
-            if (not started and now - self._t_load > self.START_S) or (started and idle > self.FROZEN_S):
-                why = "pas d'image après %d s" % self.START_S if not started else "image figée depuis %.0f s" % idle
+            err, et = MPV_ERR
+            fatal = bool(err) and et >= self._t_load and self.FATAL.search(err) and (
+                (not started and now - self._t_load > 1.5) or (started and idle > 1.5))
+            frozen_lim = self.FROZEN_S
+            if started and idle > self.FROZEN_S:
+                try:
+                    if (m.get("cache-speed") or 0) > 20000:      # données qui arrivent encore : un peu de patience
+                        frozen_lim = self.FROZEN_FED_S
+                except Exception:
+                    pass
+            if fatal or (not started and now - self._t_load > self.START_S) or (started and idle > frozen_lim):
+                why = ("erreur : " + net_cause(err)) if fatal else (
+                    "pas d'image après %d s" % self.START_S if not started else "image figée depuis %.0f s" % idle)
                 self._t_load = now + 30                  # (pas de second signal avant que le flux suivant ait sa chance)
                 last_val, last_move = None, now + 30
                 self.liveStuck.emit(why)
