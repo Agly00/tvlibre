@@ -12,7 +12,7 @@ Window {
     color: offscreenUi ? "#010001" : (externalVideo ? "transparent" : "black")   // (#010001 : clé rendue transparente avant mpv)
     // Vidéo à part : pendant la lecture sans rien à montrer par-dessus, l'interface se retire (cage affiche la
     // vidéo seule, sans recomposition ; flashs noirs et saccades vus avec l'interface transparente au-dessus)
-    readonly property bool overlayNeeded: mode === "menu" || tracksOpen || bannerVisible || browsing || player.paused || remote.updateReady
+    readonly property bool overlayNeeded: mode === "menu" || tracksOpen || bannerVisible || browsing || player.netAlert !== "" || player.paused || remote.updateReady
                                           || noticeText !== "" || remote.standby || !player.playing
                                           || volBox.opacity > 0 || toast !== "" || vodBusy || browsing
     // (les coupures en série du 29/11 venaient de l'affichage direct, désactivé depuis dans run.sh)
@@ -1131,6 +1131,17 @@ Window {
             }
         }
 
+        // ------------------------------------------------ Wi-Fi coupé (09/12) : dit à l'écran, dans tous les modes
+        Rectangle {
+            visible: player.netAlert !== ""
+            z: 50
+            anchors.top: parent.top; anchors.topMargin: 30; anchors.horizontalCenter: parent.horizontalCenter
+            width: Math.min(1760, netT.implicitWidth + 80); height: 86; radius: 22
+            color: "#f0a01822"; border.color: "#ff5c6c"; border.width: 2
+            Text { id: netT; anchors.centerIn: parent; width: Math.min(1680, implicitWidth); elide: Text.ElideRight
+                   text: "📶  " + player.netAlert; color: "white"; font.pixelSize: 26; font.weight: Font.DemiBold }
+        }
+
         // ------------------------------------------------ colonne des chaînes en parcours (09/12)
         // Calée sur la case du logo du bandeau : la chaîne surlignée y arrive, les précédentes au-dessus, la suivante
         // en dessous ; défilement court animé.
@@ -1138,7 +1149,7 @@ Window {
             id: browseView
             visible: mode === "live" && browsing && browseList.length > 0
             x: liveBanner.x + 30; y: 0; width: 760; height: parent.height
-            model: visible ? browseList : []
+            model: browseList
             currentIndex: browseIndex
             interactive: false
             spacing: 20
@@ -1147,6 +1158,16 @@ Window {
             preferredHighlightEnd: liveBanner.y + 30 + 160
             highlightMoveDuration: 140; highlightMoveVelocity: -1
             cacheBuffer: 400
+            // à l'ouverture : calée tout de suite sur la chaîne regardée (sans défiler depuis la première)
+            // (un changement de liste remet l'index à 0 sans repasser par la liaison : on la rétablit)
+            function sync() {
+                highlightMoveDuration = 0
+                currentIndex = Qt.binding(function() { return browseIndex })
+                positionViewAtIndex(browseIndex, ListView.SnapPosition)
+                highlightMoveDuration = 140
+            }
+            onVisibleChanged: if (visible) Qt.callLater(sync)
+            onModelChanged: Qt.callLater(sync)
             delegate: Item {
                 width: browseView.width; height: 160
                 property bool cur: index === browseIndex

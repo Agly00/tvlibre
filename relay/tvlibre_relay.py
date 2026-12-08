@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import http.client, urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.24.25"
+VERSION = "1.24.26"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -2568,6 +2568,66 @@ def _wifi_stalls():
 
 
 NET_LOG = "/var/lib/tvlibre/reseau.log"
+# État du Wi-Fi vu par le gardien, lu par l'app télé (/reseau) pour le dire à l'écran (09/12)
+NET_STATE = {"box": True, "coupe_depuis": None, "etape": 0, "puce_figee_5min": 0, "pilotage_box": 0, "verrou": ""}
+
+
+def _wnm_frames():
+    """Demandes de la box au Raspberry de changer de borne (802.11v, « band steering ») auxquelles la puce n'a pas su
+    répondre : vues le 08/12 juste avant les coupures (« Unknown Frame: category 0xa »)"""
+    return len(re.findall(r"Unknown Frame: category 0xa", sh(["dmesg"], timeout=10)))
+
+
+WIFI_REFUS = "/var/lib/tvlibre/wifi-verrou-refuse"
+
+
+def wifi_harden():
+    """Stabilisation du Wi-Fi (09/12), sans matériel :
+    1. pays réglementaire CH : la puce ne tente plus, toutes les 30 min, des canaux qu'elle refuse (« set chanspec fail »)
+    2. Raspberry accroché à la borne de la box (BSSID) : NetworkManager ne cherche plus d'autre borne en arrière-plan
+       et ne suit plus les demandes de changement de borne qui ont précédé les coupures.
+    Le verrou est annulé de lui-même si la box n'est plus jointe pendant 90 s dans les 3 min qui suivent."""
+    sh(["iw", "reg", "set", "CH"])
+    if not shutil.which("nmcli") or os.path.exists(WIFI_REFUS):
+        NET_STATE["verrou"] = "non" if os.path.exists(WIFI_REFUS) else ""
+        return
+    act = sh(["nmcli", "-t", "-f", "NAME,TYPE,DEVICE", "connection", "show", "--active"])
+    con = next((l.rsplit(":", 2)[0] for l in act.splitlines() if l.endswith(":wlan0")), None)
+    m = re.search(r"Connected to ([0-9a-f:]{17})", sh(["iw", "dev", "wlan0", "link"]))
+    if not con or not m:
+        return
+    bssid = m.group(1).upper()
+    cur = sh(["nmcli", "-g", "802-11-wireless.bssid", "connection", "show", con]).replace("\\", "").strip().upper()
+    if cur == bssid:
+        NET_STATE["verrou"] = bssid
+        return
+    if cur:
+        return                                         # (verrou posé à la main sur une autre borne : on n'y touche pas)
+    try:
+        st = json.loads(urllib.request.urlopen("http://127.0.0.1:8091/state", timeout=3).read())
+        if st.get("playing"):
+            return                                     # (pas pendant une lecture : la reconnexion coupe ~5 s)
+    except Exception:
+        pass
+    _net_note("Wi-Fi : accroché à la borne %s de la box (connexion %s)" % (bssid, con))
+    sh(["nmcli", "connection", "modify", con, "802-11-wireless.bssid", bssid], timeout=20)
+    sh(["nmcli", "connection", "up", con], timeout=60)
+    lost, t0 = 0, time.time()
+    while time.time() - t0 < 180:
+        time.sleep(5)
+        gw = re.search(r"default via (\S+) dev wlan0", sh(["ip", "-4", "route"]))
+        ok = bool(gw) and subprocess.run(["ping", "-c", "1", "-W", "2", "-I", "wlan0", gw.group(1)],
+                                         capture_output=True, timeout=5).returncode == 0
+        lost = 0 if ok else lost + 5
+        if lost >= 90:
+            _net_note("Wi-Fi : box injoignable avec le verrou de borne, verrou annulé")
+            sh(["nmcli", "connection", "modify", con, "802-11-wireless.bssid", ""], timeout=20)
+            sh(["nmcli", "connection", "up", con], timeout=60)
+            open(WIFI_REFUS, "w").close()
+            NET_STATE["verrou"] = "non"
+            return
+    NET_STATE["verrou"] = bssid
+    _net_note("Wi-Fi : verrou de borne gardé (box jointe)")
 
 
 def _net_note(msg):
@@ -2589,6 +2649,7 @@ def net_guard_loop():
     time.sleep(60)
     down_since, step, last_beat, armed = None, 0, 0.0, False
     stalls0, stalls_at_down = _wifi_stalls(), 0
+    wnm0, hardened, ok_since = _wnm_frames(), False, None
     while True:
         time.sleep(5)
         try:
@@ -2603,14 +2664,27 @@ def net_guard_loop():
         except Exception:
             ok = False
         now = time.time()
+        NET_STATE["box"] = ok or not armed
+        NET_STATE["coupe_depuis"] = round(now - down_since) if (down_since and not ok) else None
+        NET_STATE["etape"] = step
+        ok_since = (ok_since or now) if ok else None
+        if armed and not hardened and ok_since and now - ok_since > 60:
+            hardened = True
+            try:
+                wifi_harden()
+            except Exception as e:
+                _net_note("Wi-Fi : stabilisation impossible (%s)" % e)
         if now - last_beat > 300:
             last_beat = now
             link = sh(["iw", "dev", "wlan0", "link"]).replace("\n", " ")
             sig = re.search(r"signal: (-?\d+)", link)
             st = _wifi_stalls()
-            log("battement : box %s · Wi-Fi %s · charge %s · puce figée %d fois en 5 min" % ("ok" if ok else "injoignable",
-                (sig.group(1) + " dBm") if sig else "non connecté", open("/proc/loadavg").read().split()[0], st - stalls0))
-            stalls0 = st
+            wn = _wnm_frames()
+            log("battement : box %s · Wi-Fi %s · charge %s · puce figée %d fois en 5 min · box demande de changer de borne %d fois · verrou %s" % (
+                "ok" if ok else "injoignable", (sig.group(1) + " dBm") if sig else "non connecté",
+                open("/proc/loadavg").read().split()[0], st - stalls0, wn - wnm0, NET_STATE["verrou"] or "aucun"))
+            NET_STATE["puce_figee_5min"], NET_STATE["pilotage_box"] = st - stalls0, wn - wnm0
+            stalls0, wnm0 = st, wn
         if ok and not armed:
             armed = True                       # (la box a répondu au moins une fois : le test est fiable ici)
             log("réseau : gardien actif (box %s)" % gw)
@@ -5009,6 +5083,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.js({"error": "seulement depuis le réseau de la maison"}, 403)
                 txt = sh(["journalctl", "-u", "tvlibre-tv.service", "-n", "150", "--no-pager", "-o", "short-iso"], timeout=15)
                 return self.send(200, _mask(txt).encode())
+            if u.path == "/reseau":
+                return self.js(dict(NET_STATE))
             if u.path == "/busy":
                 Sessions.remote_busy_until = time.time() + 90
                 return self.js({"ok": True})

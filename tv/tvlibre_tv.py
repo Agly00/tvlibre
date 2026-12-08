@@ -1850,6 +1850,17 @@ MPV_ERR = ["", 0.0]                   # dernière erreur réseau de mpv (texte, 
 # serveur renvoie le direct à partir de sa réserve, ~15 s plus tôt ; mpv le voit (« Invalid audio PTS a -> b ») et
 # rejoue ces secondes. (heure, recul en s)
 LIVE_REWIND = collections.deque(maxlen=50)
+# Wi-Fi du Raspberry vu par le gardien du relais (09/12 : coupé, la télécommande du téléphone ne passait plus et
+# l'image restait figée sans un mot). {"down": bool, "since": s, "etape": n}
+NET = {"down": False, "since": 0, "etape": 0}
+NET_STEPS = {0: "attente", 1: "Wi-Fi reconnecté", 2: "puce Wi-Fi relancée", 3: "redémarrage du Raspberry"}
+
+
+def net_text():
+    if not NET["down"]:
+        return ""
+    return "Wi-Fi du Raspberry coupé depuis %d s · la télécommande du téléphone ne peut plus le joindre · reconnexion automatique (%s)" % (
+        NET["since"], NET_STEPS.get(NET["etape"], ""))
 
 
 def net_cause(line):
@@ -1905,6 +1916,7 @@ class Player(QObject):
     ses téléchargements de fond se mettent en pause pendant qu'on regarde."""
     changed = Signal()
     tick = Signal()
+    netChanged = Signal()
     progressSaved = Signal()       # lecture arrêtée et notée : la rangée « En cours » est recalculée (09/12)
 
     def __init__(self, xt, demo=False):
@@ -1924,6 +1936,7 @@ class Player(QObject):
         self._cache_wait = False                # mpv attend des données (paused-for-cache)
         self._vod_state = {}
         self.liveStuck.connect(self._on_stuck)
+        threading.Thread(target=self._net_poll, daemon=True).start()
         self.wakeReady.connect(self._finish_wake)
         if not demo:
             threading.Thread(target=self._live_watch, daemon=True).start()
@@ -2369,6 +2382,13 @@ class Player(QObject):
             k = max(1, it.get("_tried", 1))
             if started and idle < 2 and st and k <= len(st):
                 FLUX_OK.mark(it.get("gid") or it.get("name", ""), st[k - 1])
+            if NET["down"]:
+                # Wi-Fi coupé : changer de flux ne sert à rien, on attend son retour (la chaîne repart seule)
+                self._live_st = {"show": True, "title": "Wi-Fi du Raspberry coupé depuis %d s" % NET["since"],
+                                 "detail": "reconnexion automatique (%s) · la chaîne reprend dès son retour" % NET_STEPS.get(NET["etape"], ""),
+                                 "reserve": "", "low": False, "ahead": 0}
+                last_move, self._t_load = now, max(self._t_load, now - 1)
+                continue
             self._live_st = self._live_state(it, started, idle, now)
             self._rewind_check(it, m, now)
             err, et = MPV_ERR
@@ -2513,6 +2533,8 @@ class Player(QObject):
             except Exception as e:
                 print("état du film :", e, flush=True)
                 st = {}
+            if st.get("show") and NET["down"] and (self._item or {}).get("kind") != "live":
+                st = dict(st, title="Wi-Fi du Raspberry coupé depuis %d s · le film reprend dès son retour" % NET["since"])
             if st != self._vod_state:
                 self._vod_state = st
                 self.vodStateChanged.emit()
@@ -2617,6 +2639,38 @@ class Player(QObject):
     @Property("QVariantMap", notify=vodStateChanged)
     def vodState(self):
         return self._vod_state
+
+    @Property(str, notify=netChanged)
+    def netAlert(self):
+        return getattr(self, "_net_alert", "")
+
+    def _net_poll(self):
+        """État du Wi-Fi demandé au relais (local, joignable même sans Wi-Fi) toutes les 2 s"""
+        was = False
+        while True:
+            time.sleep(2)
+            try:
+                r = json.loads(urllib.request.urlopen(RELAY + "/reseau", timeout=2).read())
+                down = not r.get("box", True) and (r.get("coupe_depuis") or 0) >= 5
+                NET.update(down=down, since=r.get("coupe_depuis") or 0, etape=r.get("etape") or 0)
+            except Exception:
+                continue
+            if down and not was:
+                print("réseau : Wi-Fi coupé, annoncé à l'écran", flush=True)
+                PROBE.event("wifi coupé")
+            if was and not down:
+                print("réseau : Wi-Fi revenu", flush=True)
+                PROBE.event("wifi revenu")
+                it = self._item
+                if self._playing and it and it.get("kind") == "live" and self.mpv and self._cur_url:
+                    MPV_ERR[:] = ["", 0.0]
+                    self._t_load, self._cycles = time.time(), 0
+                    self.mpv.play(self._cur_url)        # (la chaîne reprend sur le flux où elle était)
+            was = down
+            txt = net_text()
+            if txt != getattr(self, "_net_alert", ""):
+                self._net_alert = txt
+                self.netChanged.emit()
 
     def _on_stuck(self, why):
         it = self._item
