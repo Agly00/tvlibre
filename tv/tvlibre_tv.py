@@ -735,7 +735,9 @@ class Probe:
                    image_apres=round(s["first"] - s["t0"], 1) if s["first"] else None,
                    attentes=len(s["stalls"]), attente_totale=round(sum(s["stalls"]), 1), fige_s=round(s["frozen"]),
                    definition="%sx%s" % (s["w"], s["h"]) if s["w"] else None, codec=s["codec"], hwdec=s["hwdec"],
-                   flux_essayes=s["streams_tried"], drapeaux=dict(s["flags"]))
+                   flux_essayes=s["streams_tried"], drapeaux=dict(s["flags"]),
+                   son={k: v for k, v in (s.get("son") or {}).items() if k in ("codec", "frequence", "canaux", "format")}
+                   | ({"kbps_moyen": round(sum(s["son"]["kbps"]) / len(s["son"]["kbps"]))} if (s.get("son") or {}).get("kbps") else {}))
 
     def mark(self, origin="iPhone"):
         """« Signaler » : ce que voyait l'utilisateur, avec les 2 dernières minutes"""
@@ -966,6 +968,59 @@ class Probe:
                         p.qualityLow.emit()           # flux suivant de la chaîne, s'il y en a un
             else:
                 s["low_since"] = None
+        self._audio_tick(m, s, now)
+
+    # -- capteur de son (08/12 : son métallique sans aucune trace dans la boîte noire) --
+    # Ce qu'il relève : format du son à la source (codec, débit, fréquence, canaux) et à la sortie, correction de
+    # vitesse appliquée pour suivre l'écran, erreurs du décodeur son, coupures de la sortie, paquets de son abîmés.
+    # Tout écart devient un événement « son » daté, avec sa cause probable, et un drapeau de la séance.
+    SON_MIN_KBPS = 64
+
+    def _audio_tick(self, m, s, now):
+        a = s.setdefault("son", {"vu": False, "kbps": [], "corr": [], "alerte": {}})
+        if not a["vu"] and s["first"]:
+            ap = self._get(m, "audio-params") or {}
+            ao = self._get(m, "audio-out-params") or {}
+            if ap:
+                a["vu"] = True
+                a.update(codec=self._get(m, "audio-codec-name"), frequence=ap.get("samplerate"),
+                         canaux=ap.get("channel-count"), format=ap.get("format"),
+                         sortie_frequence=ao.get("samplerate"), sortie_canaux=ao.get("channel-count"))
+                self.write("son", name=s["name"], codec=a["codec"], frequence=a["frequence"], canaux=a["canaux"],
+                           sortie="%s Hz, %s canaux" % (a["sortie_frequence"], a["sortie_canaux"]))
+        kb = self._get(m, "audio-bitrate")
+        if kb:
+            a["kbps"] = (a["kbps"] + [kb / 1000])[-15:]
+        corr = self._get(m, "audio-speed-correction")
+        if corr:
+            a["corr"] = (a["corr"] + [corr])[-8:]
+        recent = [e for e in list(AUDIO_EV) if e[0] > now - 20 and e[0] >= s["t0"]]
+        dec = [e for e in recent if e[1] == "décodeur"]
+        und = [e for e in recent if e[1] == "sortie"]
+        bad = [e for e in recent if e[1] == "paquet"]
+        issues = []
+        if len(dec) >= 3:
+            issues.append(("décodeur", "%d erreurs du décodeur son en 20 s (son abîmé à la source ou paquets perdus) : %s"
+                           % (len(dec), dec[-1][2][:120])))
+        if len(und) >= 2:
+            issues.append(("sortie", "%d coupures de la sortie son en 20 s (le Pi ne fournit pas le son à temps)" % len(und)))
+        if len(bad) >= 3:
+            issues.append(("paquets", "%d paquets abîmés en 20 s dans le flux (pertes réseau)" % len(bad)))
+        if len(a["corr"]) >= 5 and all(abs(c - 1) > 0.005 for c in a["corr"][-5:]):
+            issues.append(("vitesse", "son accéléré ou ralenti de %.1f %% pour suivre l'écran (peut donner un son métallique)"
+                           % ((a["corr"][-1] - 1) * 100)))
+        if len(a["kbps"]) >= 10 and now - s["t0"] > 20:
+            avg = sum(a["kbps"]) / len(a["kbps"])
+            if avg < self.SON_MIN_KBPS:
+                issues.append(("débit", "son très compressé à la source : %.0f kbit/s (%s) ; sonne métallique sur tout appareil"
+                               % (avg, a.get("codec") or "?")))
+        for kind, detail in issues:
+            if now - a["alerte"].get(kind, 0) > 120:     # (une alerte par cause toutes les 2 min au plus)
+                a["alerte"][kind] = now
+                s["flags"]["son : " + kind] += 1
+                self.write("son abîmé", name=s["name"], cause=kind, detail=detail,
+                           codec=a.get("codec"), frequence=a.get("frequence"), canaux=a.get("canaux"))
+                print("son abîmé (%s) : %s" % (s["name"], detail), flush=True)
 
     # -- sonde de sortie : ce qui part réellement vers la télé (image finale composée par cage) --
     def _screen_loop(self):
@@ -1171,6 +1226,13 @@ class MpvProc:
             print("[mpv]", line, flush=True)
             if re.search(r"failed|Failed|timed out|Error|error|Server returned|refused", line) and "subtitle" not in line:
                 MPV_ERR[:] = [line, time.time()]                  # (cause montrée dans le bandeau d'état du direct)
+            # capteur de son : erreurs du décodeur son, coupures de la sortie, paquets abîmés
+            if "[ffmpeg/audio]" in line or line.startswith("[ad]") or "[ad]" in line[:8]:
+                AUDIO_EV.append((time.time(), "décodeur", line))
+            elif "underrun" in line.lower():
+                AUDIO_EV.append((time.time(), "sortie", line))
+            elif "Packet corrupt" in line or "PES packet size mismatch" in line or "Continuity check failed" in line:
+                AUDIO_EV.append((time.time(), "paquet", line))
             if "Will reconnect" in line and time.time() - self.__dict__.get("_last_rc", 0) > 5:
                 self.__dict__["_last_rc"] = time.time()            # (une note toutes les 5 s au plus)
                 PROBE.event("reconnexion", detail=line[-160:])
@@ -1483,6 +1545,7 @@ class UiOverlay(QObject):
                 cost * 1000, getattr(self, "_grab_ms", 0), lag), flush=True)
 
 LAST_KEY = [0.0]
+AUDIO_EV = collections.deque(maxlen=300)   # (heure, type, ligne) : événements du son vus dans le journal de mpv
 ESCAPE_KEY = [0.0]                    # dernier appui sur Retour ou Menu (téléphone ou télécommande de la télé)
 APP_T0 = time.monotonic()
 RESCUE_LOG = os.path.join(DATA, "secours.log")
@@ -3035,6 +3098,13 @@ def main():
         sys.exit("interface introuvable ou invalide")
     player.window = engine.rootObjects()[0]          # (remise au-dessus après une relance de mpv)
     PLAYER[0] = player
+    # outils disponibles pour l'alignement par le son au changement de source (préparation)
+    try:
+        import numpy  # noqa: F401
+        has_np = "oui"
+    except ImportError:
+        has_np = "non"
+    print("outils : numpy %s, ffmpeg %s" % (has_np, "oui" if shutil.which("ffmpeg") else "non"), flush=True)
     stall_watch(app)
     if external and DRM_VIDEO:
         player.overlay = UiOverlay(player.window, player)
