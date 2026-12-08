@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import http.client, urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.24.30"
+VERSION = "1.24.31"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -2648,12 +2648,8 @@ def wifi_harden():
         if cur == target or not WIFI_STALLS_LOCKED[0]:
             return
         _net_note("Wi-Fi : puce encore figée %d fois en 10 min avec le verrou 5 GHz : essai de la borne 2,4 GHz" % WIFI_STALLS_LOCKED[0])
-    try:
-        st = json.loads(urllib.request.urlopen("http://127.0.0.1:8091/state", timeout=3).read())
-        if st.get("playing") and not st.get("standby"):
-            return                                     # (pas pendant une lecture : la reconnexion coupe ~5 s)
-    except Exception:
-        pass
+    # (même pendant une lecture : 09/12 00:20-00:46, la puce 5 GHz se figeait sous la charge du film, coupures de
+    #  80 à 140 s toutes les 2 min, et le passage attendait la fin du film ; la reconnexion ne coupe que ~5 s)
     _net_note("Wi-Fi : passage sur la borne 2,4 GHz de la box %s (connexion %s)" % (target, con))
     sh(["nmcli", "connection", "modify", con, "802-11-wireless.bssid", target], timeout=20)
     sh(["nmcli", "connection", "up", con], timeout=60)
@@ -2715,9 +2711,17 @@ def net_guard_loop():
             sig = re.search(r"signal: (-?\d+)", link)
             st = _wifi_stalls()
             wn = _wnm_frames()
-            log("battement : box %s · Wi-Fi %s · charge %s · puce figée %d fois en 5 min · box demande de changer de borne %d fois · verrou %s" % (
+            try:
+                c = _wifi_con()
+                NET_STATE["profil_bssid"] = sh(["nmcli", "-g", "802-11-wireless.bssid", "connection", "show", c]).replace("\\", "").strip() if c else ""
+                fq = re.search(r"freq: (\d+)", sh(["iw", "dev", "wlan0", "link"]))
+                NET_STATE["bande"] = ("2,4 GHz" if fq and int(fq.group(1)) < 3000 else "5 GHz") if fq else "?"
+            except Exception:
+                pass
+            log("battement : box %s · Wi-Fi %s · charge %s · puce figée %d fois en 5 min · box demande de changer de borne %d fois · verrou %s · profil %s · bande %s" % (
                 "ok" if ok else "injoignable", (sig.group(1) + " dBm") if sig else "non connecté",
-                open("/proc/loadavg").read().split()[0], st - stalls0, wn - wnm0, NET_STATE["verrou"] or "aucun"))
+                open("/proc/loadavg").read().split()[0], st - stalls0, wn - wnm0, NET_STATE["verrou"] or "aucun",
+                NET_STATE.get("profil_bssid") or "sans borne fixe", NET_STATE.get("bande", "?")))
             NET_STATE["puce_figee_5min"], NET_STATE["pilotage_box"] = st - stalls0, wn - wnm0
             hist = NET_STATE.setdefault("_hist", [])
             hist.append(st - stalls0); del hist[:-2]

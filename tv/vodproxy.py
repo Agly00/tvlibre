@@ -157,6 +157,18 @@ class Film:
         n = sum(b for t, b in dq if now - t <= window)
         return n / window
 
+    # Réserve confortable : téléchargement modéré, au plus 3 fois le débit du film (09/12 : à pleine vitesse, la puce
+    # Wi-Fi 5 GHz du Raspberry se figeait sous la charge, coupures de 1 à 2 min ; et le flux d'un film n'a pas besoin
+    # de plus une fois 2 min d'avance prises)
+    PACE_AHEAD_S, PACE_FACTOR = 120, 3.0
+
+    def _pace(self):
+        fr = self.film_rate()
+        if self.ahead_bytes() / fr < self.PACE_AHEAD_S:
+            return 0.0
+        rate = self._rate(self.received, 5)
+        return 0.0 if rate <= self.PACE_FACTOR * fr else min(0.5, (64 << 10) / (self.PACE_FACTOR * fr))
+
     def film_rate(self):
         """Débit du film (octets/s), d'après ce que mpv consomme sur 60 s (au moins 150 ko/s par prudence)"""
         return max(150e3, self._rate(self.delivered, 60))
@@ -340,7 +352,10 @@ class Film:
         opened = time.time()
         slow_since = None
         pos = start
+        pace = 0.0
         while not self.closed:
+            if pace:
+                time.sleep(pace)             # (hors du verrou : mpv continue de lire pendant la pause)
             try:
                 data = r.read(64 << 10)      # (délai de lecture : SILENT_S, connexion muette → exception)
             except (socket.timeout, TimeoutError):
@@ -376,6 +391,7 @@ class Film:
                     pos += n
                 self.conn_pos = pos
                 self.cond.notify_all()
+                pace = self._pace()
                 target = self._target()
                 if target is None or target != pos:
                     r.close()                # réserve pleine, ou lecture ailleurs : on se repositionne
