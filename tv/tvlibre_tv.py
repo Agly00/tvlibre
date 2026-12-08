@@ -3104,7 +3104,8 @@ def main():
         has_np = "oui"
     except ImportError:
         has_np = "non"
-    print("outils : numpy %s, ffmpeg %s" % (has_np, "oui" if shutil.which("ffmpeg") else "non"), flush=True)
+    import shutil as _shu
+    print("outils : numpy %s, ffmpeg %s" % (has_np, "oui" if _shu.which("ffmpeg") else "non"), flush=True)
     stall_watch(app)
     if external and DRM_VIDEO:
         player.overlay = UiOverlay(player.window, player)
