@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import http.client, urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.24.28"
+VERSION = "1.24.29"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -2579,6 +2579,7 @@ def _wnm_frames():
 
 
 WIFI_REFUS = "/var/lib/tvlibre/wifi-24-refuse"
+WIFI_STALLS_LOCKED = [0]                       # blocages récents de la puce malgré le verrou (déclenche le 2,4 GHz)
 
 
 def _wifi_con():
@@ -2617,11 +2618,14 @@ def wifi_harden():
     if not target:
         _net_note("Wi-Fi : pas de borne 2,4 GHz de la box assez forte, rien changé")
         return
-    if cur == target:
-        NET_STATE["verrou"] = target
-        return
     if cur:
-        return                                         # (verrou posé à la main sur une autre borne : on n'y touche pas)
+        # Borne déjà verrouillée (le 08/12 à 22:29 sur la borne 5 GHz : plus aucune « puce figée » ensuite, les
+        # recherches de bornes en arrière-plan de NetworkManager semblaient figer la puce). On ne passe en 2,4 GHz
+        # que si la puce se fige encore avec ce verrou (3 fois en 10 min).
+        NET_STATE["verrou"] = cur
+        if cur == target or not WIFI_STALLS_LOCKED[0]:
+            return
+        _net_note("Wi-Fi : puce encore figée %d fois en 10 min avec le verrou 5 GHz : essai de la borne 2,4 GHz" % WIFI_STALLS_LOCKED[0])
     try:
         st = json.loads(urllib.request.urlopen("http://127.0.0.1:8091/state", timeout=3).read())
         if st.get("playing") and not st.get("standby"):
@@ -2693,6 +2697,11 @@ def net_guard_loop():
                 "ok" if ok else "injoignable", (sig.group(1) + " dBm") if sig else "non connecté",
                 open("/proc/loadavg").read().split()[0], st - stalls0, wn - wnm0, NET_STATE["verrou"] or "aucun"))
             NET_STATE["puce_figee_5min"], NET_STATE["pilotage_box"] = st - stalls0, wn - wnm0
+            hist = NET_STATE.setdefault("_hist", [])
+            hist.append(st - stalls0); del hist[:-2]
+            if sum(hist) >= 3 and NET_STATE.get("verrou", "").count(":") == 5 and not os.path.exists(WIFI_REFUS):
+                WIFI_STALLS_LOCKED[0] = sum(hist)
+                hardened = False                       # (nouvel essai : la borne 2,4 GHz)
             stalls0, wnm0 = st, wn
         if ok and not armed:
             armed = True                       # (la box a répondu au moins une fois : le test est fiable ici)
@@ -5102,7 +5111,7 @@ class Handler(BaseHTTPRequestHandler):
                 txt = sh(["journalctl", "-u", "tvlibre-tv.service", "-n", "150", "--no-pager", "-o", "short-iso"], timeout=15)
                 return self.send(200, _mask(txt).encode())
             if u.path == "/reseau":
-                return self.js(dict(NET_STATE))
+                return self.js({k: v for k, v in NET_STATE.items() if not k.startswith("_")})
             if u.path == "/busy":
                 Sessions.remote_busy_until = time.time() + 90
                 return self.js({"ok": True})
