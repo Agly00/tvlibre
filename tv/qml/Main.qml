@@ -71,23 +71,26 @@ Window {
     property int rowsPrevPage: -1
     onRowsChanged: {
         if (rowsPrevPage === page && rowsPrev.length) {
-            var o = {}, ri = rowIndex
+            var o = {}, ri = rowIndex, prevAt = {}
             var curTitle = rowsPrev[rowIndex] ? rowsPrev[rowIndex].title : ""
+            for (var q = 0; q < rowsPrev.length; q++) prevAt[rowsPrev[q].title] = q
             for (var i = 0; i < rows.length; i++) {
-                var j = -1
-                for (var q = 0; q < rowsPrev.length; q++) if (rowsPrev[q].title === rows[i].title) { j = q; break }
+                var t = rows[i].title, j = prevAt.hasOwnProperty(t) ? prevAt[t] : -1
                 if (j < 0) { o[i] = 0; continue }
-                if (rows[i].title === curTitle) ri = i
-                var old = rowsPrev[j].items[col(j)], idx = -1
-                if (old) for (var x = 0; x < rows[i].items.length; x++)
-                    if (String(rows[i].items[x].id) === String(old.id) && rows[i].items[x].kind === old.kind) { idx = x; break }
-                o[i] = idx >= 0 ? idx : Math.max(0, Math.min(col(j), rows[i].items.length - 1))
+                if (t === curTitle) ri = i
+                var c = col(j)
+                if (t !== "En cours") { o[i] = c; continue }      // (seule « En cours » change de contenu)
+                var old = rowsPrev[j].items[c], items = rows[i].items, idx = -1
+                if (old) for (var x = 0; x < items.length; x++)
+                    if (String(items[x].id) === String(old.id) && items[x].kind === old.kind) { idx = x; break }
+                o[i] = idx >= 0 ? idx : Math.max(0, Math.min(c, items.length - 1))
             }
             colIndex = o
             rowIndex = Math.max(0, Math.min(ri, rows.length - 1))
         }
         rowsPrev = rows; rowsPrevPage = page
-    }    property var openSeries: null
+    }
+    property var openSeries: null
     property string returnArea: ""          // fiche d'où la lecture a été lancée (« detail », « episodes »)
     // Images (logos, affiches) qui n'ont pas pu se charger (VPN encore en connexion au démarrage…) : redemandées
     // toutes les 30 s ; le suffixe « #rN » change l'adresse vue par le cache sans changer la requête
@@ -153,7 +156,12 @@ Window {
     property int guideTick: 0
     property string toast: ""
     readonly property bool searchActive: page === 5
-    readonly property var rows: page === 5 ? catalog.searchRows : page === 1 ? catalog.movieRows : page === 2 ? catalog.seriesRows : []
+    // rangées du catalogue lues une fois par chargement ; « En cours » ajoutée devant (seule recalculée au retrait)
+    property var movieBase: catalog.movieRows
+    property var seriesBase: catalog.seriesRows
+    readonly property var rows: page === 5 ? catalog.searchRows
+        : page === 1 ? catalog.movieContinue.concat(movieBase)
+        : page === 2 ? catalog.seriesContinue.concat(seriesBase) : []
 
     Connections {
         target: catalog

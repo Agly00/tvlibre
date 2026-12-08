@@ -457,13 +457,25 @@ class Catalog(QObject):
             return self._channels.get(self._groups[gi]["id"], [])
         return []
 
+    # « En cours » à part des autres rangées (09/12) : le retrait d'une affiche ou l'arrêt d'une lecture ne recalcule
+    # plus tout le catalogue (des milliers d'affiches converties pour l'interface : 20 s figée sur le Raspberry)
+    progressChanged = Signal()
+
     @Property("QVariantList", notify=changed)
     def movieRows(self):
+        return self._movie_rows
+
+    @Property("QVariantList", notify=progressChanged)
+    def movieContinue(self):
         cont = [dict(v["item"], progress=v["pos"] / max(1, v["dur"])) for v in WATCH.in_progress("movie") if "item" in v]
-        return ([{"title": "En cours", "items": cont}] if cont else []) + self._movie_rows
+        return [{"title": "En cours", "items": cont}] if cont else []
 
     @Property("QVariantList", notify=changed)
     def seriesRows(self):
+        return self._series_rows
+
+    @Property("QVariantList", notify=progressChanged)
+    def seriesContinue(self):
         # « En cours » comme sur le téléphone : une affiche par série, sur l'épisode le plus récent
         cont, seen = [], set()
         for v in WATCH.in_progress("episode"):
@@ -475,7 +487,7 @@ class Catalog(QObject):
             cont.append({"id": sid, "name": it.get("seriesName") or it.get("name"), "poster": it.get("poster") or "",
                          "kind": "series", "hue": 0.6, "progress": v["pos"] / max(1, v["dur"]),
                          "sub": "S%s É%s" % (it.get("season"), it.get("episode"))})
-        return ([{"title": "En cours", "items": cont, "total": len(cont)}] if cont else []) + self._series_rows
+        return [{"title": "En cours", "items": cont, "total": len(cont)}] if cont else []
 
     @Slot(str, result="QVariantList")
     def allItems(self, key):
@@ -725,13 +737,15 @@ class Catalog(QObject):
             WATCH.remove(lambda k, v: v.get("kind") == "episode" and str((v.get("item") or {}).get("series")) == str(vid))
         else:
             WATCH.remove(lambda k, v: k == "%s:%s" % (kind, vid))
-        self.changed.emit()
+        t0 = time.time()
+        self.progressChanged.emit()
+        print("En cours : %s %s retiré (interface %.2f s)" % (kind, vid, time.time() - t0), flush=True)
 
     @Slot(str)
     def forgetAll(self, kind):
         """Vide « En cours » des films (« movie ») ou des séries (« episode »)"""
         WATCH.remove(lambda k, v: v.get("kind") == kind)
-        self.changed.emit()
+        self.progressChanged.emit()
 
     @Slot(str, result="QVariantMap")
     def seriesResume(self, series_id):
@@ -3510,7 +3524,7 @@ def main():
         xt = Xtream(cfg["server"], cfg["username"], cfg["password"])
     catalog = Catalog(xt, demo=args.demo, fallback=cfg.get("fallback", []) if not args.demo else ())
     player = Player(xt, demo=args.demo)
-    player.progressSaved.connect(catalog.changed)
+    player.progressSaved.connect(catalog.progressChanged)
     remote = Remote()
     remote.player = player
     remote.catalog = catalog                     # (messages de panne envoyés par le relais)
