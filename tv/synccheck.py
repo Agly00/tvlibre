@@ -14,7 +14,7 @@ import tempfile
 import threading
 import time
 
-SECONDS = 40
+SECONDS = 90                                 # (Netplus a son propre retard sur le direct, ~20-30 s)
 MAX_OFFSET = 15.0
 RATE = 20                                    # points d'empreinte par seconde
 SR = 8000
@@ -42,7 +42,7 @@ def _z(x):
 def offset(ref, other):
     """Décalage (s) de `other` par rapport à `ref` : un morceau du milieu de `other` est cherché dans `ref`.
     Renvoie (décalage, corrélation, net) ; décalage > 0 : `other` montre l'image plus tard que `ref`."""
-    w = 15 * RATE
+    w = 20 * RATE
     if len(other) < w + 2 * RATE or len(ref) < w:
         return None, 0.0, False
     a = (len(other) - w) // 2
@@ -68,52 +68,68 @@ def record(url, ua, out_path, results, key):
         results[key] = {"rc": -1, "err": str(e)[:200], "t0": t0}
 
 
+def measure(np_url, x_url, ua, tmp):
+    """Décalage d'un flux Xtream par rapport à Netplus (enregistrés en même temps) : (décalage, corrélation, net, erreur)"""
+    res = {}
+    a, b = os.path.join(tmp, "np.raw"), os.path.join(tmp, "x.raw")
+    th = [threading.Thread(target=record, args=(np_url, ua, a, res, "np")),
+          threading.Thread(target=record, args=(x_url, ua, b, res, "x"))]
+    for t in th:
+        t.start()
+    for t in th:
+        t.join()
+    try:
+        ra, rb = open(a, "rb").read(), open(b, "rb").read()
+    except OSError:
+        ra = rb = b""
+    for f in (a, b):
+        try:
+            os.remove(f)
+        except OSError:
+            pass
+    if len(ra) < SR * 2 * 40 or len(rb) < SR * 2 * 40:
+        return None, 0.0, False, "enregistrement incomplet (%s / %s)" % (
+            (res.get("np") or {}).get("err", "")[:50] or "%d s" % (len(ra) // (SR * 2)),
+            (res.get("x") or {}).get("err", "")[:50] or "%d s" % (len(rb) // (SR * 2)))
+    off, c, sharp = offset(envelope(ra), envelope(rb))
+    if off is not None:
+        off += res.get("x", {}).get("t0", 0) - res.get("np", {}).get("t0", 0)
+    return off, c, sharp, None
+
+
 def run(pairs, ua, busy, log=print):
-    """pairs : [(clé, nom, url_netplus, url_caraibes)] → rapport (dict) ; s'arrête si `busy()` devient vrai"""
+    """pairs : [(clé, nom, url_netplus, url_metropole_xtream, url_caraibes)] → rapport ; Netplus sert d'étalon commun
+    (un seul flux Xtream à la fois : compte limité à une connexion). S'arrête si `busy()` devient vrai."""
     report = {"date": time.strftime("%d/%m %H:%M"), "chaines": [], "synchrones": []}
     tmp = tempfile.mkdtemp(prefix="tvlibre-sync-")
-    for k, name, np_url, car_url in pairs:
+    for k, name, np_url, metro_url, car_url in pairs:
         if busy():
             report["interrompu"] = "lecture lancée sur la télé"
             break
-        res = {}
-        a, b = os.path.join(tmp, "np.raw"), os.path.join(tmp, "car.raw")
-        th = [threading.Thread(target=record, args=(np_url, ua, a, res, "np")),
-              threading.Thread(target=record, args=(car_url, ua, b, res, "car"))]
-        for t in th:
-            t.start()
-        for t in th:
-            t.join()
         entry = {"chaine": name}
-        try:
-            ra, rb = open(a, "rb").read(), open(b, "rb").read()
-        except OSError:
-            ra = rb = b""
-        if len(ra) < SR * 2 * 20 or len(rb) < SR * 2 * 20:
-            entry["verdict"] = "enregistrement impossible (%s / %s)" % (
-                (res.get("np") or {}).get("err", "")[:60] or "%d s" % (len(ra) // (SR * 2)),
-                (res.get("car") or {}).get("err", "")[:60] or "%d s" % (len(rb) // (SR * 2)))
+        om, cm, sm, em = measure(np_url, metro_url, ua, tmp)
+        if busy():
+            report["interrompu"] = "lecture lancée sur la télé"
+            break
+        oc, cc, sc, ec = measure(np_url, car_url, ua, tmp)
+        entry.update(metropole_s=None if om is None else round(om, 1), caraibes_s=None if oc is None else round(oc, 1),
+                     correlation="%.2f / %.2f" % (cm, cc))
+        if em or ec:
+            entry["verdict"] = "mesure impossible : " + (em or ec)
+        elif not sm:
+            entry["verdict"] = "métropole non retrouvée face à Netplus (mesure non concluante)"
+        elif not sc:
+            entry["verdict"] = "Caraïbes : pas le même passage à ±35 s de la métropole (décalage horaire ou autre programme) : gardée à part"
         else:
-            off, c, sharp = offset(envelope(ra), envelope(rb))
-            # (les deux enregistrements n'ont pas démarré exactement au même instant : écart de départ corrigé)
-            start_gap = (res.get("car", {}).get("t0", 0) - res.get("np", {}).get("t0", 0))
-            if off is not None:
-                off = off + start_gap
-            entry.update(decalage_s=None if off is None else round(off, 1), correlation=round(c, 2))
-            if sharp and abs(off) <= MAX_OFFSET:
-                entry["verdict"] = "synchrone (écart %.1f s)" % off
+            d = oc - om
+            entry["ecart_s"] = round(d, 1)
+            if abs(d) <= MAX_OFFSET:
+                entry["verdict"] = "synchrone avec la métropole (écart %.1f s)" % d
                 report["synchrones"].append(k)
-            elif sharp:
-                entry["verdict"] = "même programme mais décalé de %.0f s : gardée à part" % off
             else:
-                entry["verdict"] = "pas le même passage dans la fenêtre de ±%d s (décalage horaire ou programme différent) : gardée à part" % SECONDS
+                entry["verdict"] = "même programme mais décalé de %.0f s : gardée à part" % d
         report["chaines"].append(entry)
         log("synchro Caraïbes : %s : %s" % (name, entry["verdict"]))
-        for f in (a, b):
-            try:
-                os.remove(f)
-            except OSError:
-                pass
     try:
         os.rmdir(tmp)
     except OSError:

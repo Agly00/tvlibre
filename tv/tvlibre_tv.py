@@ -404,17 +404,20 @@ class Catalog(QObject):
     # -- test de synchronisation Canal+ Caraïbes / métropole (lancé par la boîte aux lettres, télé à l'arrêt) --
     def sync_pairs(self):
         raw = getattr(self, "_raw", None) or []
-        np = {}
+        np, metro = {}, {}
         for c in raw:
+            k = lineup.key(c["name"])
             if c.get("url") and "netplus" in c["url"].lower():
-                np.setdefault(lineup.key(c["name"]), c["url"])
+                np.setdefault(k, c["url"])
+            elif c.get("xtream") and not lineup.is_caribbean(c) and not lineup.is_reunion(c) and c.get("country") == "fr":
+                metro.setdefault(k, c["id"])
         pairs, seen = [], set()
         for c in raw:
             k = lineup.key(c["name"])
-            if lineup.is_caribbean(c) and k in np and k not in seen and self.xt:
+            if lineup.is_caribbean(c) and k in np and k in metro and k not in seen and self.xt:
                 seen.add(k)
-                pairs.append((k, lineup.display(c["name"]), np[k], self.xt.live_url(c["id"])))
-        return pairs[:8]
+                pairs.append((k, lineup.display(c["name"]), np[k], self.xt.live_url(metro[k]), self.xt.live_url(c["id"])))
+        return pairs[:5]
 
     def run_sync_check(self, busy):
         pairs = self.sync_pairs()
@@ -3205,7 +3208,7 @@ def serve_remote(remote, player, port=8091):
                     finally:
                         cat._sync_running = False
                 threading.Thread(target=job, daemon=True).start()
-                return self.reply(200, {"ok": True, "duree_s": 50 * len(cat.sync_pairs())})
+                return self.reply(200, {"ok": True, "duree_s": 200 * len(cat.sync_pairs())})
             if u.path == "/synchro":
                 try:
                     return self.reply(200, json.load(open(CARAIBES)))
