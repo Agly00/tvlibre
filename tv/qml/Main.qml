@@ -882,7 +882,7 @@ Window {
             property var e: epg(ch.id || "")
             Rectangle {
                 x: 30; y: 30; width: 260; height: 160; radius: 18
-                color: liveBanner.ch.logo ? "#26262c" : Qt.hsla(liveBanner.ch.hue || 0.6, 0.35, 0.28, 1)
+                color: liveBanner.ch.logo ? "#000000" : Qt.hsla(liveBanner.ch.hue || 0.6, 0.35, 0.28, 1)
                 Image { anchors.fill: parent; anchors.margins: 22; onStatusChanged: if (status === Image.Error) imgFailed = true; source: imgUrl(liveBanner.ch.logo || ""); fillMode: Image.PreserveAspectFit }
                 Text { visible: !liveBanner.ch.logo; anchors.centerIn: parent; text: liveBanner.ch.name || ""; color: "white"; font.pixelSize: 30; font.weight: Font.Bold }
             }
@@ -1050,6 +1050,11 @@ Window {
             Text { id: noticeLabel; anchors.centerIn: parent; text: noticeText; color: "white"; font.pixelSize: 28 }
         }
 
+        // écran masqué pendant le recalage par le son (la nouvelle source repasse en accéléré un passage déjà vu)
+        Rectangle {
+            anchors.fill: parent; color: "black"; z: 930
+            visible: vodBusy && !!player.vodState.cover
+        }
         // ------------------------------------------------ état du film quand l'image s'arrête
         Rectangle {
             z: 940; visible: vodBusy && !tracksOpen

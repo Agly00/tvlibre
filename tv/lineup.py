@@ -14,6 +14,9 @@ QUALITY = {"hd", "fhd", "uhd", "sd", "4k", "hevc", "h265", "h264", "raw", "backu
            "1080p", "720p", "576p", "50fps", "60fps", "hdr", "plus", "full", "ʜᴅ"}
 PREFIX = re.compile(r"^\s*[|\[(]?\s*(FR|FRA|CH|SUI|UK|GB|US|USA|EN|BE|CA|RE|AR|DE|IT|ES)\s*[|\])\:\-]\s*", re.I)
 REU = re.compile(r"^\s*(C\+\s*)?R[ÉE]U(NION)?\s*[|:\-]\s*", re.I)
+# Bouquet Canal+ Caraïbes (« C+ CAR| TF1 ») : préfixe retiré, pour que ses chaînes rejoignent les chaînes standard
+# (08/12 : TF1, M6, BFM TV… en double dans « Autres chaînes françaises ») ; ses flux passent en secours
+CAR = re.compile(r"^\s*(C\+\s*)?(CAR|CARA[IÏ]BES|ANTILLES)\s*[|:\-]\s*", re.I)
 GLUED = re.compile(r"(?<=[A-Za-z])\+\d{1,2}(?=$|[\s)\]|_])")
 PREFIX2 = re.compile(r"^[\W_]*(FR|FRA|CH|SUI|UK|GB|US|USA|EN|BE|CA|RE)[\W_]+", re.I)
 CODES = {"fr", "fra", "ch", "sui", "uk", "gb", "us", "usa", "en", "be", "ca", "re"}
@@ -42,9 +45,16 @@ def shifted(raw):
 
 
 def strip_reunion(s):
-    """« C+ RÉU| TF1 HD » → « TF1 HD » : la version Réunion vient en secours de la chaîne"""
-    m = REU.match(s)
-    return s[m.end():] if m and s[m.end():].strip() else s
+    """« C+ RÉU| TF1 HD » → « TF1 HD », « C+ CAR| TF1 » → « TF1 » : versions d'outre-mer, en secours de la chaîne"""
+    for rx in (REU, CAR):
+        m = rx.match(s)
+        if m and s[m.end():].strip():
+            return s[m.end():]
+    return s
+
+
+def is_caribbean(c):
+    return CAR.match(unicodedata.normalize("NFKC", c["name"])) is not None
 
 
 def key(raw):
@@ -58,7 +68,7 @@ def key(raw):
 
 def display(raw):
     """Nom affiché : sans préfixe de pays ni HD/FHD/4K à la fin"""
-    words = clean(raw).split()
+    words = clean(strip_reunion(unicodedata.normalize("NFKC", raw))).split()
     while len(words) > 1 and fold(words[-1]).strip("+") in QUALITY:
         words.pop()
     return " ".join(words)
@@ -129,8 +139,9 @@ def build(channels, excluded=(), moved=None, merged=None):
     blocks = DEF["main"] + DEF["after_themes"]
     slots, themed, order = {}, {}, {}
     # versions Réunion en dernier : seulement en secours, après les flux de métropole
-    for c in [c for c in channels if not is_reunion(c)] + [c for c in channels if is_reunion(c)]:
-        if shifted(c["name"]):
+    rank = lambda c: 2 if is_reunion(c) else (1 if is_caribbean(c) else 0)
+    for c in sorted(channels, key=rank):
+        if shifted(c["name"]) or is_event(c):
             continue
         k, cc = key(c["name"]), c.get("country", "other")
         placed = False
@@ -165,7 +176,8 @@ def build(channels, excluded=(), moved=None, merged=None):
     def ordered(ch):
         # Plus de priorité à Netplus (07/12 : « cela n'apporte rien ») : Xtream d'abord, Netplus en secours ; l'app
         # met ensuite en tête le flux qui a marché la dernière fois pour cette chaîne
-        ch["streams"].sort(key=lambda s: 0 if s.get("xtream") else 1)
+        # (versions d'outre-mer, Caraïbes puis Réunion, en tout dernier secours)
+        ch["streams"].sort(key=lambda s: (2 if is_reunion(s) else 1 if is_caribbean(s) else 0, 0 if s.get("xtream") else 1))
         return ch
 
     out = []

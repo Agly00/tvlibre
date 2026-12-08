@@ -13,6 +13,7 @@ Lancement :
 import argparse
 import hashlib
 import json
+import soundalign
 import os
 import random
 import re
@@ -1824,7 +1825,9 @@ class Player(QObject):
             common["volume"] = "%g" % self._vol["volume"]
             common["mute"] = "yes" if self._vol["mute"] else "no"
             # Volume égalisé : compresseur léger, sans retard du son (les pubs et chaînes trop fortes sont ramenées)
-            common["af"] = "lavfi=[acompressor=threshold=0.1:ratio=3:attack=20:release=300:makeup=2]"
+            # (avant : empreinte du son pour l'alignement au changement de source, voir soundalign.py)
+            common["af"] = ((soundalign.AF + ",") if soundalign.ENABLED else "") + \
+                "lavfi=[acompressor=threshold=0.1:ratio=3:attack=20:release=300:makeup=2]"
             self._common = common
         if not demo and self.external:
             self._spawn_external()
@@ -1882,6 +1885,7 @@ class Player(QObject):
         it = dict(it)
         prev = (self._item or {}).get("kind") if self._playing else None
         self._acct_wait = False
+        self._align_cancel()
         self._item, self._playing, self._paused = it, True, False
         self.since = time.time()
         self._pos, self._dur = 0.0, 0.0
@@ -2280,6 +2284,10 @@ class Player(QObject):
     def _live_state(self, it, started, idle, now):
         """Direct : bandeau d'état comme pour les films dès que l'image manque (recherche du signal, image arrêtée),
         avec le flux essayé, sa source et la cause réseau vue par mpv"""
+        if getattr(self, "_align", None):
+            return {"show": True, "cover": True, "title": "Changement de source · recalage sur la dernière image vue",
+                    "detail": "mesure par le son en cours · Retour pour revenir au menu", "reserve": "", "low": False,
+                    "ahead": 0}
         if getattr(self, "_acct_wait", False):
             a = getattr(self, "_acct_info", {}) or {}
             if isinstance(a.get("actives"), int):
@@ -2509,7 +2517,10 @@ class Player(QObject):
         if self.mpv and self.external:
             live = it.get("kind") == "live"
             hls = live and bool(it.get("url"))         # flux de liste (Netplus…) : HLS ; Xtream : TS continu
-            self.mpv.command("set", "stream-lavf-o", LAVF_HLS if hls else (LAVF_LIVE if live else LAVF_VOD))
+            lavf = LAVF_HLS if hls else (LAVF_LIVE if live else LAVF_VOD)
+            self.mpv.command("set", "stream-lavf-o", lavf)
+            # départ en arrière dans la réserve HLS : option du démultiplexeur (pas du flux)
+            self.mpv.command("set", "demuxer-lavf-o", ("live_start_index=-%d" % it["_back"]) if hls and it.get("_back") else "")
             # HLS : analyse des pistes limitée à 1 s (ffmpeg lit sinon ~5 s de chaque rendu, vidéo et son, avant
             # la première image) ; les autres flux gardent l'analyse par défaut
             self.mpv.command("set", "demuxer-lavf-analyzeduration", "1" if hls else "0")
@@ -2525,12 +2536,93 @@ class Player(QObject):
             it["_tried"] = tried + 1
             it["id"], it["url"] = st[tried]["id"], st[tried]["url"]
             PROBE.event("flux suivant", essai=tried + 1, sur=len(st))
+            self._align_prepare(it)
             if self.mpv:
                 self._lavf(it)                         # (Netplus ↔ Xtream : options réseau du bon type de flux)
                 self._t_load = time.time()
                 self._cur_url = it["url"] or self.xt.live_url(it["id"])
                 self.mpv.play(self._cur_url)
             self.changed.emit()
+
+    # -- Alignement par le son au changement de source (08/12) --
+    # L'ancienne source a laissé l'empreinte de ses 30 dernières secondes de son. Si la nouvelle est Netplus, elle
+    # démarre ~40 s en arrière (sa réserve le permet), muette et cachée, en accéléré ; dès 7 s d'empreinte, on la
+    # place dans l'ancienne et on saute exactement à la dernière image vue. Sinon (flux Xtream continu, qui ne garde
+    # que le présent), pas de retour en arrière possible : reprise en direct, comme avant.
+    # (historique de 60 s : la nouvelle source démarre ~40 s en arrière, il faut qu'elle tombe dedans)
+    ALIGN_MAX_S, ALIGN_MEASURE_S, ALIGN_HIST_S = 30, 7, 60
+
+    def _align_prepare(self, it):
+        self._align = None
+        if not soundalign.ENABLED:
+            it.pop("_back", None)
+            return
+        nxt = (it.get("url") or "").lower()
+        env = soundalign.read_env()
+        t0, old = soundalign.grid(env, self.ALIGN_HIST_S)
+        if "netplus" not in nxt or len(old) < soundalign.RATE * 10:
+            if len(old) >= soundalign.RATE * 10:
+                PROBE.event("recalage impossible", raison="nouvelle source sans réserve (direct seul)")
+            it.pop("_back", None)
+            return
+        it["_back"] = 7                                   # (≈ 7 morceaux de ~6 s)
+        try:
+            os.remove(soundalign.ENV_FILE)                # (la nouvelle source écrit dans un fichier neuf)
+        except OSError:
+            pass
+        self._align = {"old": old, "t0": t0, "end": env[-1][0], "it": it, "t": time.time(),
+                       "mute": bool(self._vol.get("mute"))}
+        if self.mpv:
+            self.mpv.send(["set_property", "mute", True])
+            self.mpv.send(["set_property", "speed", 3.0])
+        threading.Thread(target=self._align_run, args=(self._align,), daemon=True).start()
+
+    def _align_cancel(self):
+        a = getattr(self, "_align", None)
+        if a:
+            self._align_finish(a, "annulé (autre chaîne ou arrêt)")
+
+    def _align_finish(self, a, note):
+        if getattr(self, "_align", None) is not a:
+            return
+        self._align = None
+        if self.mpv:
+            self.mpv.send(["set_property", "speed", 1.0])
+            self.mpv.send(["set_property", "mute", a["mute"]])
+        print("recalage par le son : %s" % note, flush=True)
+        PROBE.event("recalage", resultat=note)
+
+    def _align_run(self, a):
+        deadline = time.time() + 20
+        while time.time() < deadline and getattr(self, "_align", None) is a and self._item is a["it"]:
+            time.sleep(0.4)
+            env = soundalign.read_env()
+            if len(env) < 2 or env[-1][0] - env[0][0] < self.ALIGN_MEASURE_S:
+                continue
+            n0, new = soundalign.grid(env, None)
+            # la nouvelle source (lue en accéléré) peut démarrer avant la fenêtre gardée de l'ancienne : on fait
+            # glisser le morceau comparé, de 2 s en 2 s, jusqu'à ce qu'il y tombe
+            w = int(self.ALIGN_MEASURE_S * soundalign.RATE)
+            found = None
+            for k in range(a.get("k", 0), len(new) - w + 1, int(2 * soundalign.RATE)):
+                lag, c = soundalign.locate(a["old"], new[k:k + w])
+                a["k"], a["c"] = k, c
+                if lag is not None:
+                    found = (k, lag, c)
+                    break
+            if not found:
+                continue
+            k, lag, c = found
+            # ce morceau (nouvelle, à n0 + k) = ancienne à t0 + lag ; dernière image vue = ancienne fin
+            target = n0 + k / soundalign.RATE + (a["end"] - (a["t0"] + lag / soundalign.RATE))
+            if self.mpv:
+                self.mpv.send(["set_property", "speed", 1.0])
+                self.mpv.send(["seek", target, "absolute+exact"])
+            time.sleep(0.6)
+            self._align_finish(a, "repris à la dernière image vue (écart mesuré %.1f s, corrélation %.2f)"
+                               % (target - n0, c))
+            return
+        self._align_finish(a, "pas de correspondance (corrélation %.2f) : reprise en direct" % a.get("c", 0))
 
     @Slot()
     def playTest(self):
@@ -2548,6 +2640,8 @@ class Player(QObject):
 
     @Slot()
     def stop(self):
+        self._align_cancel()
+
         def close_proxy():
             try:
                 from vodproxy import CLIENT as PROXY
