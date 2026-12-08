@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import http.client, urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.24.26"
+VERSION = "1.24.27"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -3650,6 +3650,15 @@ class DiagMailbox:
                        "--no-pager"], timeout=60)[-30000:]
         if a == "dmesg":
             return sh(["dmesg", "-T"], timeout=30)[-20000:]
+        if a == "journal_wifi":
+            # coupures vues par NetworkManager et wpa_supplicant (qui coupe, avec quel code), bornes visibles, lien
+            out = sh(["journalctl", "-u", "NetworkManager", "-u", "wpa_supplicant", "--since",
+                      "-%d min" % min(240, int(arg or 30)), "--no-pager"], timeout=60)[-40000:]
+            out += "\n\n=== lien ===\n" + sh(["iw", "dev", "wlan0", "link"])
+            out += "\n=== pays ===\n" + sh(["iw", "reg", "get"])[:600]
+            out += "\n=== bornes visibles ===\n" + sh(["nmcli", "-f", "BSSID,SSID,CHAN,FREQ,RATE,SIGNAL,SECURITY,ACTIVE",
+                                                       "device", "wifi", "list"], timeout=30)
+            return out
         if a == "journal_precedent":
             # ce qui s'est passé avant le dernier redémarrage (noyau, relais, app télé) et le carnet du réseau
             n = str(min(800, int(arg or 200)))
