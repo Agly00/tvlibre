@@ -166,6 +166,20 @@ class WatchStore:
                 json.dump(self.items, f)
             os.replace(tmp, self.path)
 
+    def remove(self, pred):
+        """Retire les lectures en cours choisies (étiquettes « En cours »)"""
+        with self.lock:
+            keep = {k: v for k, v in self.items.items() if not pred(k, v)}
+            n = len(self.items) - len(keep)
+            if n:
+                self.items = keep
+                os.makedirs(DATA, exist_ok=True)
+                tmp = self.path + ".tmp"
+                with open(tmp, "w") as f:
+                    json.dump(self.items, f)
+                os.replace(tmp, self.path)
+            return n
+
     def in_progress(self, kind):
         out = [v for v in self.items.values() if v.get("kind") == kind and 60 < v.get("pos", 0) < v.get("dur", 1) * 0.95]
         return sorted(out, key=lambda v: -v.get("t", 0))
@@ -680,6 +694,31 @@ class Catalog(QObject):
     @Slot(str, result="QVariantMap")
     def seriesMeta(self, series_id):
         return dict(getattr(self, "_smeta", {}).get(str(series_id), {}))
+
+    @Slot(str, str, result="QVariantMap")
+    def resumeOf(self, kind, vid):
+        """Lecture déjà commencée de ce film ou épisode : position, pour « Reprendre à … » sur la fiche"""
+        w = WATCH.get("%s:%s" % (kind, vid))
+        if w and 60 < w.get("pos", 0) < w.get("dur", 1) * 0.95:
+            p = int(w["pos"])
+            return {"pos": p, "dur": w.get("dur", 0),
+                    "label": ("%d:%02d:%02d" % (p // 3600, p % 3600 // 60, p % 60)) if p >= 3600 else "%d:%02d" % (p // 60, p % 60)}
+        return {}
+
+    @Slot(str, str)
+    def forgetProgress(self, kind, vid):
+        """Retire l'étiquette « En cours » d'un film, ou de toute une série (kind « series »)"""
+        if kind == "series":
+            WATCH.remove(lambda k, v: v.get("kind") == "episode" and str((v.get("item") or {}).get("series")) == str(vid))
+        else:
+            WATCH.remove(lambda k, v: k == "%s:%s" % (kind, vid))
+        self.changed.emit()
+
+    @Slot(str)
+    def forgetAll(self, kind):
+        """Vide « En cours » des films (« movie ») ou des séries (« episode »)"""
+        WATCH.remove(lambda k, v: v.get("kind") == kind)
+        self.changed.emit()
 
     @Slot(str, result="QVariantMap")
     def seriesResume(self, series_id):
@@ -1955,7 +1994,7 @@ class Player(QObject):
             it["streams"] = FLUX_OK.order(it.get("gid") or it.get("name", ""), it["streams"])
             it["id"], it["url"], it["_tried"] = it["streams"][0]["id"] or it["id"], it["streams"][0]["url"], 1
         start = 0.0
-        if it["kind"] in ("movie", "episode"):
+        if it["kind"] in ("movie", "episode") and not it.get("_from_start"):
             w = WATCH.get(it["kind"] + ":" + it["id"])
             if w and 60 < w.get("pos", 0) < w.get("dur", 1) * 0.95:
                 start = w["pos"] - 5

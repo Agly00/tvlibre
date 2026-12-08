@@ -48,7 +48,18 @@ Window {
     property var detailInfo: ({})
     property int detailBtn: 0
     property string noticeText: ""
-    function openMovie(it) { detailItem = it; detailInfo = ({}); detailBtn = 0; area = "detail"; catalog.requestInfo(it.id) }
+    function openMovie(it) { detailItem = it; detailInfo = ({}); detailBtn = 0; area = "detail"; catalog.requestInfo(it.id)
+                             detailResume = catalog.resumeOf("movie", String(it.id)) }
+    // Film déjà commencé : « Reprendre à … », « Depuis le début », et de quoi retirer l'étiquette « En cours » (08/12)
+    property var detailResume: ({})
+    property var detailButtons: detailResume.pos
+        ? [{k: "resume", t: "▶  Reprendre à " + detailResume.label}, {k: "start", t: "↺  Depuis le début"},
+           {k: "dl", t: "⬇  Télécharger"}, {k: "forget", t: "✕  Retirer d'En cours"}]
+        : [{k: "play", t: "▶  Lire"}, {k: "dl", t: "⬇  Télécharger"}]
+    // (position relue au retour sur la fiche, une fois la lecture arrêtée et notée)
+    Timer { id: resumeRefresh; interval: 1500; onTriggered: if (detailItem && area === "detail") detailResume = catalog.resumeOf("movie", String(detailItem.id)) }
+    onAreaChanged: if (area === "detail" && detailItem) resumeRefresh.restart()
+    property bool seriesForgetFocus: false
     property var openSeries: null
     property string returnArea: ""          // fiche d'où la lecture a été lancée (« detail », « episodes »)
     // Images (logos, affiches) qui n'ont pas pu se charger (VPN encore en connexion au démarrage…) : redemandées
@@ -83,6 +94,7 @@ Window {
     property string seriesError: ""
     function openSeriesSheet(it) {
         openSeries = it
+        seriesForgetFocus = false
         seriesEpisodes = []
         seriesInfo = catalog.seriesMeta(it.id)
         seriesResumeEp = ({})
@@ -310,17 +322,35 @@ Window {
         // Touche Menu : retour direct au rail des sections (Direct, Films…), d'où qu'on soit dans les menus
         if (k === "menu") { detailItem = null; openSeries = null; area = "rail"; return }
         if (area === "detail") {
-            if (k === "left") detailBtn = 0
-            else if (k === "right") detailBtn = 1
+            if (k === "left") detailBtn = Math.max(0, detailBtn - 1)
+            else if (k === "right") detailBtn = Math.min(detailButtons.length - 1, detailBtn + 1)
             else if (k === "ok" || k === "play") {
                 // la fiche reste ouverte derrière la lecture : Retour y ramène (synopsis, Lire), d'où qu'on soit venu
-                if (detailBtn === 0) { returnArea = "detail"; player.play(detailItem); mode = "vod"; showBanner() }
+                var b = (detailButtons[detailBtn] || {}).k
+                if (b === "play" || b === "resume") { returnArea = "detail"; player.play(detailItem); mode = "vod"; showBanner() }
+                else if (b === "start") {
+                    var it0 = Object.assign({}, detailItem); it0._from_start = true
+                    returnArea = "detail"; player.play(it0); mode = "vod"; showBanner()
+                }
+                else if (b === "forget") {
+                    catalog.forgetProgress("movie", String(detailItem.id)); detailResume = ({}); detailBtn = 0
+                    showToast("Retiré d'En cours")
+                }
                 else catalog.download(detailItem)
             }
             else if (k === "back") { area = backArea; detailItem = null }
             return
         }
         if (area === "episodes") {
+            // bouton « Retirer d'En cours » au-dessus de la liste (▲ depuis le premier épisode)
+            if (seriesForgetFocus) {
+                if (k === "ok" && openSeries) {
+                    catalog.forgetProgress("series", String(openSeries.id)); seriesResumeEp = ({}); seriesForgetFocus = false
+                    showToast("Série retirée d'En cours")
+                } else if (k === "down" || k === "back") seriesForgetFocus = false
+                return
+            }
+            if (k === "up" && epIndex === 0 && seriesResumeEp.id) { seriesForgetFocus = true; return }
             if (k === "up") epIndex = Math.max(0, epIndex - 1)
             else if (k === "down") epIndex = Math.min(seriesEpisodes.length - 1, epIndex + 1)
             else if (k === "ok" && seriesEpisodes.length) { returnArea = "episodes"; player.play(seriesEpisodes[epIndex]); mode = "vod"; showBanner() }
@@ -841,6 +871,13 @@ Window {
                            color: dim; font.pixelSize: 24 }
                     Text { width: parent.width; text: seriesInfo.plot || "Pas de résumé."; color: fg; font.pixelSize: 24
                            wrapMode: Text.WordWrap; maximumLineCount: 6; elide: Text.ElideRight; lineHeight: 1.15 }
+                    Rectangle {
+                        visible: !!seriesResumeEp.id
+                        width: forgetTxt.implicitWidth + 40; height: 52; radius: 12
+                        color: seriesForgetFocus ? "white" : "#2c2c33"
+                        Text { id: forgetTxt; anchors.centerIn: parent; text: "✕  Retirer d'En cours" + (seriesForgetFocus ? "" : "   (▲)")
+                               color: seriesForgetFocus ? "#111" : "white"; font.pixelSize: 22; font.weight: Font.DemiBold }
+                    }
                     Text { visible: !!seriesResumeEp.id; color: accent; font.pixelSize: 24; font.weight: Font.DemiBold
                            text: "▶  Reprendre S" + seriesResumeEp.season + " É" + seriesResumeEp.episode + "  " + (seriesResumeEp.name || "")
                                  + "  (" + Math.round((seriesResumeEp.progress || 0) * 100) + " %)" }
@@ -1070,13 +1107,13 @@ Window {
                         text: (detailInfo.director ? "Réalisation : " + detailInfo.director + "   " : "") + (detailInfo.cast ? "Avec : " + detailInfo.cast : "")
                     }
                     Row {
-                        spacing: 30
+                        spacing: detailButtons.length > 2 ? 16 : 30
                         Repeater {
-                            model: ["▶  Lire", "⬇  Télécharger"]
+                            model: detailButtons
                             Rectangle {
-                                width: 300; height: 80; radius: 16
+                                width: detailButtons.length > 2 ? 305 : 300; height: 80; radius: 16
                                 color: detailBtn === index ? "white" : "#2c2c33"
-                                Text { anchors.centerIn: parent; text: modelData; font.pixelSize: 30; font.weight: Font.DemiBold
+                                Text { anchors.centerIn: parent; text: modelData.t; font.pixelSize: detailButtons.length > 2 ? 23 : 30; font.weight: Font.DemiBold
                                        color: detailBtn === index ? "#111" : "white" }
                             }
                         }
