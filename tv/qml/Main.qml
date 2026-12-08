@@ -12,7 +12,7 @@ Window {
     color: offscreenUi ? "#010001" : (externalVideo ? "transparent" : "black")   // (#010001 : clé rendue transparente avant mpv)
     // Vidéo à part : pendant la lecture sans rien à montrer par-dessus, l'interface se retire (cage affiche la
     // vidéo seule, sans recomposition ; flashs noirs et saccades vus avec l'interface transparente au-dessus)
-    readonly property bool overlayNeeded: mode === "menu" || tracksOpen || bannerVisible || player.paused || remote.updateReady
+    readonly property bool overlayNeeded: mode === "menu" || tracksOpen || bannerVisible || browsing || player.paused || remote.updateReady
                                           || noticeText !== "" || remote.standby || !player.playing
                                           || volBox.opacity > 0 || toast !== "" || vodBusy || browsing
     // (les coupures en série du 29/11 venaient de l'affichage direct, désactivé depuis dans run.sh)
@@ -260,17 +260,40 @@ Window {
     }
 
     // ------------------------------------------------ parcours des chaînes (08/12)
-    // ▲▼ (ou glisser sur le pavé du téléphone) : une liste de chaînes défile par-dessus l'image, la chaîne surlignée
-    // montre son programme dans le bandeau ; OK passe dessus. Chaîne +/− (téléphone) : changement direct.
+    // ▲▼ (ou glisser haut/bas sur le pavé du téléphone) : une colonne de chaînes défile à gauche, la chaîne calée sur
+    // la case du logo du bandeau montre son programme ; ◀▶ programme précédent / suivant de cette chaîne ; OK passe
+    // dessus ; Retour referme. Ordre de la liste : première chaîne en haut, comme l'appli téléphone (09/12).
+    // Chaîne +/− (téléphone) : changement direct, sans colonne.
     property bool browsing: false
     property var browseList: []
     property int browseIndex: 0
-    Timer { id: browseTimer; interval: 8000; onTriggered: browsing = false }
+    property int progOffset: 0          // 0 : émission en cours ; ±n : n-ième avant / après
+    Timer { id: browseTimer; interval: 15000; onTriggered: { browsing = false; progOffset = 0 } }
     function browseMove(d) {
-        if (!browsing) { browseList = liveList; browseIndex = liveIndex; browsing = true }
+        if (!browsing) { browseList = liveList; browseIndex = liveIndex; browsing = true; d = 0 }
         if (!browseList.length) return
         browseIndex = (browseIndex + d + browseList.length) % browseList.length
+        progOffset = 0
         browseTimer.restart(); showBanner()
+    }
+    // Émission n° `off` (0 = en cours) d'une chaîne, d'après la grille complète (passé compris)
+    function progAt(ch, off) {
+        guideTick
+        if (!ch || !ch.id) return { state: "none" }
+        var l = catalog.guide(ch.id), now = Date.now() / 1000
+        if (!l.length) return { state: "loading" }
+        var i = -1
+        for (var k = 0; k < l.length; k++) if (l[k].start <= now && l[k].stop > now) { i = k; break }
+        if (i < 0) for (k = 0; k < l.length; k++) if (l[k].start > now) { i = k; break }
+        if (i < 0) return { state: "none" }
+        var j = i + off
+        if (j < 0 || j >= l.length) return { state: "none" }
+        var p = l[j]
+        function hm(t) { var d = new Date(t * 1000); return ("0" + d.getHours()).slice(-2) + ":" + ("0" + d.getMinutes()).slice(-2) }
+        var day = new Date(p.start * 1000).toDateString() !== new Date().toDateString()
+        return { state: "ok", title: p.title, desc: p.desc || "", start: hm(p.start), end: hm(p.stop),
+                 day: day ? new Date(p.start * 1000).toLocaleDateString(Qt.locale("fr_FR"), "ddd d") : "",
+                 past: p.stop <= now, archive: p.archive }
     }
     function browseTo(num) {
         if (mode !== "live") return
@@ -279,17 +302,17 @@ Window {
             for (var i = 0; i < lists[l].length; i++)
                 if (String(lists[l][i].num) === String(num)) {
                     if (!browsing && lists[l] === liveList && i === liveIndex) return   // (chaîne déjà regardée)
-                    browseList = lists[l]; browseIndex = i; browsing = true
+                    browseList = lists[l]; browseIndex = i; browsing = true; progOffset = 0
                     browseTimer.restart(); showBanner(); return
                 }
     }
     function browseOk() {
-        browsing = false; browseTimer.stop()
+        browsing = false; browseTimer.stop(); progOffset = 0
         if (browseList === liveList && browseIndex === liveIndex) return
         playLive(browseList, browseIndex)
     }
     function zapBy(d) {
-        browsing = false
+        browsing = false; progOffset = 0
         if (liveList.length < 2) return
         liveIndex = (liveIndex + d + liveList.length) % liveList.length
         player.play(liveList[liveIndex]); showBanner()
@@ -298,11 +321,13 @@ Window {
 
     function liveKey(k) {
         if (k === "up" || k === "down") {
-            browseMove(k === "up" ? 1 : -1)
+            browseMove(k === "down" ? 1 : -1)     // première chaîne en haut : ▼ = suivante
         } else if (k === "chup" || k === "chdown") {
             zapBy(k === "chup" ? 1 : -1)
+        } else if ((k === "left" || k === "right") && browsing) {
+            progOffset += k === "right" ? 1 : -1
+            browseTimer.restart()
         } else if (k === "left" || k === "right") {
-            browsing = false
             var n = catalog.groups.length
             if (n < 2) return
             groupIndex = (groupIndex + (k === "left" ? -1 : 1) + n) % n
@@ -314,7 +339,7 @@ Window {
             bannerVisible ? bannerTimer.stop() : null
             bannerVisible = !bannerVisible
         } else if (k === "back" && browsing) {
-            browsing = false; browseTimer.stop()
+            browsing = false; browseTimer.stop(); progOffset = 0
         } else if (k === "back" || k === "menu") {
             browsing = false
             player.stop(); mode = "menu"; page = 0; area = "grid"      // menus : la chaîne s'arrête net
@@ -992,47 +1017,20 @@ Window {
             }
         }
 
-        // ------------------------------------------------ liste des chaînes en parcours (au-dessus du bandeau)
-        Rectangle {
-            id: browsePanel
-            visible: mode === "live" && browsing && browseList.length > 0
-            x: parent.width - width - 110; y: 60; width: 640; height: 7 * 96 + 24; radius: 26
-            color: "#e6141418"
-            Column {
-                x: 12; y: 12; width: parent.width - 24
-                Repeater {
-                    model: 7
-                    Rectangle {
-                        property int idx: (browseIndex + (3 - index) + browseList.length * 3) % Math.max(1, browseList.length)   // (▲ = chaîne suivante, affichée au-dessus)
-                        property var c: browseList[idx] || ({})
-                        property bool cur: index === 3
-                        width: parent.width; height: 96; radius: 16
-                        color: cur ? "#ffffff" : "transparent"
-                        opacity: cur ? 1 : (index === 0 || index === 6 ? 0.45 : 0.8)
-                        Rectangle {
-                            x: 12; y: 12; width: 104; height: 72; radius: 10; color: "#000000"
-                            Image { anchors.fill: parent; anchors.margins: 8; fillMode: Image.PreserveAspectFit; source: imgUrl(c.logo || "") }
-                        }
-                        Text { x: 132; y: 14; width: parent.width - 150; elide: Text.ElideRight
-                               text: (c.num ? c.num + "   " : "") + (c.name || ""); font.pixelSize: 28; font.weight: Font.DemiBold
-                               color: cur ? "#111" : fg }
-                        Text { x: 132; y: 54; width: parent.width - 150; elide: Text.ElideRight
-                               text: epg(c.id || "").now || ""; font.pixelSize: 22; color: cur ? "#444" : dim }
-                    }
-                }
-            }
-        }
-
         // ------------------------------------------------ bandeau du direct
         Rectangle {
             id: liveBanner
             visible: mode === "live" && (bannerVisible || browsing)
-            anchors.bottom: parent.bottom; anchors.bottomMargin: 50
+            // en parcours, le bandeau remonte d'un cran pour laisser voir la chaîne suivante sous lui
+            anchors.bottom: parent.bottom; anchors.bottomMargin: browsing ? 200 : 50
             anchors.horizontalCenter: parent.horizontalCenter
             width: 1700; height: 220; radius: 30
             color: "#e6141418"
             property var ch: browsing ? (browseList[browseIndex] || ({})) : (liveList[liveIndex] || ({}))
             property var e: epg(ch.id || "")
+            // ◀▶ en parcours : autre émission de la chaîne surlignée
+            property bool other: browsing && progOffset !== 0
+            property var p: other ? progAt(ch, progOffset) : ({})
             Rectangle {
                 x: 30; y: 30; width: 260; height: 160; radius: 18
                 color: liveBanner.ch.logo ? "#000000" : Qt.hsla(liveBanner.ch.hue || 0.6, 0.35, 0.28, 1)
@@ -1050,8 +1048,29 @@ Window {
                            anchors.bottom: parent.bottom; anchors.bottomMargin: 4 }
                     Text { text: player.source; color: accent; font.pixelSize: 24; anchors.bottom: parent.bottom; anchors.bottomMargin: 4 }
                 }
-                Text { text: liveBanner.e.now || " "; color: fg; font.pixelSize: 30; width: parent.width; elide: Text.ElideRight }
+                Text {
+                    width: parent.width; elide: Text.ElideRight; font.pixelSize: 30; color: fg
+                    text: !liveBanner.other ? (liveBanner.e.now || " ")
+                        : liveBanner.p.state === "ok" ? liveBanner.p.title
+                        : liveBanner.p.state === "loading" ? "Programme en cours de chargement…"
+                        : (progOffset < 0 ? "Programme précédent indisponible" : "Programme suivant indisponible")
+                }
+                // autre émission : horaire, position (avant / après) et résumé
+                Text {
+                    visible: liveBanner.other; width: parent.width; elide: Text.ElideRight; font.pixelSize: 24; color: accent
+                    text: liveBanner.p.state !== "ok" ? (progOffset < 0 ? "◀ " + (-progOffset) + " avant" : (progOffset) + " après ▶")
+                        : (liveBanner.p.day ? liveBanner.p.day + "  " : "") + liveBanner.p.start + " – " + liveBanner.p.end
+                          + "     " + (progOffset < 0 ? "◀ " + (-progOffset) + " émission" + (progOffset < -1 ? "s" : "") + " avant"
+                                                       : progOffset + " émission" + (progOffset > 1 ? "s" : "") + " après ▶")
+                          + (liveBanner.p.past && liveBanner.p.archive ? "     replay disponible" : "")
+                }
+                Text {
+                    visible: liveBanner.other && liveBanner.p.state === "ok"; width: parent.width; height: 56
+                    wrapMode: Text.WordWrap; elide: Text.ElideRight; maximumLineCount: 2; font.pixelSize: 22; color: dim
+                    text: liveBanner.p.desc || ""
+                }
                 Item {
+                    visible: !liveBanner.other
                     width: parent.width; height: 26
                     Text { text: liveBanner.e.start || ""; color: dim; font.pixelSize: 20; anchors.verticalCenter: parent.verticalCenter }
                     Rectangle {
@@ -1060,11 +1079,51 @@ Window {
                     }
                     Text { text: liveBanner.e.end || ""; color: dim; font.pixelSize: 20; anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter }
                 }
-                Text { text: liveBanner.e.next ? "Ensuite : " + liveBanner.e.next : ""; color: dim; font.pixelSize: 24 }
+                Text { visible: !liveBanner.other; text: liveBanner.e.next ? "Ensuite : " + liveBanner.e.next : ""; color: dim; font.pixelSize: 24 }
             }
             Text {
                 anchors.right: parent.right; anchors.rightMargin: 36; anchors.top: parent.top; anchors.topMargin: 30
-                text: "▲▼ chaîne   ◀▶ groupe   ▶❙❙ au début"; color: dim; font.pixelSize: 20
+                text: browsing ? "▲▼ chaînes   ◀▶ programmes   OK regarder   Retour fermer" : "▲▼ chaînes   ◀▶ groupe   ▶❙❙ au début"
+                color: dim; font.pixelSize: 20
+            }
+        }
+
+        // ------------------------------------------------ colonne des chaînes en parcours (09/12)
+        // Calée sur la case du logo du bandeau : la chaîne surlignée y arrive, les précédentes au-dessus, la suivante
+        // en dessous ; défilement court animé.
+        ListView {
+            id: browseView
+            visible: mode === "live" && browsing && browseList.length > 0
+            x: liveBanner.x + 30; y: 0; width: 760; height: parent.height
+            model: visible ? browseList : []
+            currentIndex: browseIndex
+            interactive: false
+            spacing: 20
+            highlightRangeMode: ListView.StrictlyEnforceRange
+            preferredHighlightBegin: liveBanner.y + 30
+            preferredHighlightEnd: liveBanner.y + 30 + 160
+            highlightMoveDuration: 140; highlightMoveVelocity: -1
+            cacheBuffer: 400
+            delegate: Item {
+                width: browseView.width; height: 160
+                property bool cur: index === browseIndex
+                property int dist: Math.abs(index - browseIndex)
+                opacity: cur ? 1 : Math.max(0.35, 1 - 0.2 * dist)
+                Rectangle {
+                    width: 260; height: 160; radius: 18
+                    color: modelData.logo ? "#000000" : Qt.hsla(modelData.hue || 0.6, 0.35, 0.28, 1)
+                    border.color: cur ? "white" : "transparent"; border.width: 4
+                    Image { anchors.fill: parent; anchors.margins: 22; fillMode: Image.PreserveAspectFit; source: imgUrl(modelData.logo || "") }
+                    Text { visible: !modelData.logo; anchors.centerIn: parent; text: modelData.name || ""; color: "white"; font.pixelSize: 26; font.weight: Font.Bold }
+                }
+                // nom des autres chaînes (celui de la chaîne surlignée est dans le bandeau)
+                Rectangle {
+                    visible: !cur
+                    x: 280; anchors.verticalCenter: parent.verticalCenter
+                    width: Math.min(480, nameT.implicitWidth + 40); height: 64; radius: 14; color: "#e6141418"
+                    Text { id: nameT; x: 20; anchors.verticalCenter: parent.verticalCenter; width: 440; elide: Text.ElideRight
+                           text: (modelData.num ? modelData.num + "   " : "") + (modelData.name || ""); color: fg; font.pixelSize: 26; font.weight: Font.DemiBold }
+                }
             }
         }
 

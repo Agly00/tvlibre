@@ -254,6 +254,7 @@ class Catalog(QObject):
         self._movie_rows, self._series_rows = [], []
         self._epg = {}
         self._guides = {}
+        self._guides_t = {}
         from concurrent.futures import ThreadPoolExecutor
         self._pool = ThreadPoolExecutor(max_workers=4)
         self._loading = True
@@ -520,7 +521,9 @@ class Catalog(QObject):
         now = time.time()
         # rechargé à la fin de l'émission en cours, et au plus tard toutes les 15 min (2/12 : le titre restait
         # figé sur la première émission chargée) ; la progression est recalculée à chaque lecture
-        stale = e is None or (not e.get("_loading") and (now > e.get("_stop", 0) > 0 or now - e.get("_t", 0) > 900))
+        # (au plus une fois par minute : guide sans émission en cours = rechargement à chaque affichage, vu le 08/12)
+        stale = e is None or (not e.get("_loading") and now - e.get("_t", 0) > 60 and (
+            now > e.get("_stop", 0) > 0 or now - e.get("_t", 0) > 900))
         if stale and self.xt:
             self._epg[sid] = dict(e or {}, _loading=True, _t=now)
             threading.Thread(target=self._load_epg, args=(sid,), daemon=True).start()
@@ -580,7 +583,12 @@ class Catalog(QObject):
     def guide(self, sid):
         """Programmes d'une chaîne (passés et à venir), demandés au serveur la première fois"""
         g = self._guides.get(sid)
-        if g is not None:
+        # grille rechargée au bout d'une heure (09/12 : le parcours des chaînes la consulte pour ◀▶ programmes)
+        if g is not None and time.time() - self._guides_t.get(sid, 0) < 3600:
+            return g
+        self._guides_t[sid] = time.time()
+        if g:
+            self._pool.submit(self._load_guide, sid)
             return g
         self._guides[sid] = []
         if self.demo:
@@ -1338,6 +1346,12 @@ class MpvProc:
                 AUDIO_EV.append((time.time(), "sortie", line))
             elif "Packet corrupt" in line or "PES packet size mismatch" in line or "Continuity check failed" in line:
                 AUDIO_EV.append((time.time(), "paquet", line))
+            m_pts = re.search(r"Invalid audio PTS: ([\d.]+) -> ([\d.]+)", line)
+            if m_pts:
+                back = float(m_pts.group(1)) - float(m_pts.group(2))
+                if 2.5 <= back <= 90:
+                    LIVE_REWIND.append((time.time(), back))
+                    PROBE.event("retour en arrière", recul_s=round(back, 1))
             if "Will reconnect" in line and time.time() - self.__dict__.get("_last_rc", 0) > 5:
                 self.__dict__["_last_rc"] = time.time()            # (une note toutes les 5 s au plus)
                 PROBE.event("reconnexion", detail=line[-160:])
@@ -1832,6 +1846,10 @@ class StreamMemory:
 
 FLUX_OK = StreamMemory()
 MPV_ERR = ["", 0.0]                   # dernière erreur réseau de mpv (texte, heure)
+# Retours en arrière du direct (08/12) : quand la connexion au flux du fournisseur expire, ffmpeg se reconnecte et le
+# serveur renvoie le direct à partir de sa réserve, ~15 s plus tôt ; mpv le voit (« Invalid audio PTS a -> b ») et
+# rejoue ces secondes. (heure, recul en s)
+LIVE_REWIND = collections.deque(maxlen=50)
 
 
 def net_cause(line):
@@ -2348,6 +2366,7 @@ class Player(QObject):
             if started and idle < 2 and st and k <= len(st):
                 FLUX_OK.mark(it.get("gid") or it.get("name", ""), st[k - 1])
             self._live_st = self._live_state(it, started, idle, now)
+            self._rewind_check(it, m, now)
             err, et = MPV_ERR
             fatal = bool(err) and et >= self._t_load and self.FATAL.search(err) and (
                 (not started and now - self._t_load > 1.5) or (started and idle > 1.5))
@@ -2364,6 +2383,46 @@ class Player(QObject):
                 self._t_load = now + 30                  # (pas de second signal avant que le flux suivant ait sa chance)
                 last_val, last_move = None, now + 30
                 self.liveStuck.emit(why)
+
+    # Retour en arrière après reconnexion : on saute les secondes déjà vues dès qu'elles sont en réserve ; au 3e retour
+    # en 2 min, le flux est jugé instable et la chaîne passe au flux suivant (recalé par le son comme d'habitude)
+    REWIND_MAX, REWIND_WIN = 3, 120
+
+    def _rewind_check(self, it, m, now):
+        seen = getattr(self, "_rw_seen", 0.0)
+        new = [(t, d) for t, d in list(LIVE_REWIND) if t > seen and t >= self._t_load - 1]
+        if not new:
+            return
+        self._rw_seen = new[-1][0]
+        if getattr(self, "_align", None):
+            return                                  # (recalage par le son en cours : il s'en charge)
+        t_ev, back = new[-1]
+        recent = [t for t, d in LIVE_REWIND if t >= max(self._t_load - 1, now - self.REWIND_WIN)]
+        st = it.get("streams") or []
+        if len(recent) >= self.REWIND_MAX and len(st) > 1 and not getattr(self, "_align", None):
+            print("direct : %d retours en arrière en %d s : flux instable" % (len(recent), self.REWIND_WIN), flush=True)
+            self.liveStuck.emit("flux instable : %d retours en arrière en %d min" % (len(recent), self.REWIND_WIN // 60))
+            return
+        threading.Thread(target=self._rewind_skip, args=(it, m, back), daemon=True).start()
+
+    def _rewind_skip(self, it, m, back):
+        t0, ahead = time.time(), 0.0
+        while time.time() - t0 < 20 and self._item is it and self._playing and self.mpv is m:
+            try:
+                ahead = float(m.get("demuxer-cache-time") or 0) - float(m.get("time-pos") or 0)
+            except Exception:
+                ahead = 0.0
+            if ahead >= back + 0.5:
+                try:
+                    m.command("seek", round(back, 2), "relative+exact")
+                    print("direct : retour en arrière de %.1f s rattrapé après %.1f s" % (back, time.time() - t0), flush=True)
+                    PROBE.event("retour en arrière rattrapé", recul_s=round(back, 1), apres_s=round(time.time() - t0, 1))
+                except Exception as e:
+                    print("direct : rattrapage impossible :", e, flush=True)
+                return
+            time.sleep(0.5)
+        print("direct : retour en arrière de %.1f s non rattrapé (réserve %.1f s)" % (back, ahead), flush=True)
+        PROBE.event("retour en arrière non rattrapé", recul_s=round(back, 1), reserve_s=round(ahead, 1))
 
     def _live_account_wait(self, it):
         t0 = time.time()
