@@ -16,6 +16,8 @@ import time
 
 SECONDS = 90                                 # (Netplus a son propre retard sur le direct, ~20-30 s)
 MAX_OFFSET = 15.0
+MERGE_CORR = 0.8   # fusion seulement sur une preuve solide, des deux côtés (métropole et Caraïbes)
+RULE = 2           # version de la règle : un résultat d'une règle plus ancienne est ignoré par l'app
 RATE = 20                                    # points d'empreinte par seconde
 SR = 8000
 
@@ -100,7 +102,7 @@ def measure(np_url, x_url, ua, tmp):
 def run(pairs, ua, busy, log=print):
     """pairs : [(clé, nom, url_netplus, url_metropole_xtream, url_caraibes)] → rapport ; Netplus sert d'étalon commun
     (un seul flux Xtream à la fois : compte limité à une connexion). S'arrête si `busy()` devient vrai."""
-    report = {"date": time.strftime("%d/%m %H:%M"), "chaines": [], "synchrones": []}
+    report = {"date": time.strftime("%d/%m %H:%M"), "chaines": [], "synchrones": [], "regle": RULE}
     tmp = tempfile.mkdtemp(prefix="tvlibre-sync-")
     for k, name, np_url, metro_url, car_url in pairs:
         if busy():
@@ -123,7 +125,9 @@ def run(pairs, ua, busy, log=print):
         else:
             d = oc - om
             entry["ecart_s"] = round(d, 1)
-            if abs(d) <= MAX_OFFSET:
+            if min(cm, cc) < MERGE_CORR:
+                entry["verdict"] = "ressemblance trop faible (%.2f, il faut %.2f) : gardée à part" % (min(cm, cc), MERGE_CORR)
+            elif abs(d) <= MAX_OFFSET:
                 entry["verdict"] = "synchrone avec la métropole (écart %.1f s)" % d
                 report["synchrones"].append(k)
             else:

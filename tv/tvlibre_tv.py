@@ -112,7 +112,9 @@ CARAIBES = os.path.join(DATA, "caraibes.json")     # résultat du test de synchr
 
 def car_ok():
     try:
-        return set(json.load(open(CARAIBES)).get("synchrones") or [])
+        r = json.load(open(CARAIBES))
+        # résultat d'une règle plus ancienne (seuil 0,6) : ignoré, tout le bouquet reste à part
+        return set(r.get("synchrones") or []) if r.get("regle", 1) >= 2 else set()
     except Exception:
         return set()
 
