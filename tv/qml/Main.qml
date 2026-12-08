@@ -85,6 +85,8 @@ Window {
                     if (String(items[x].id) === String(old.id) && items[x].kind === old.kind) { idx = x; break }
                 o[i] = idx >= 0 ? idx : Math.max(0, Math.min(c, items.length - 1))
             }
+            // « En cours » qui apparaît alors qu'on était tout en haut : on reste tout en haut (sur elle)
+            if (rowIndex === 0 && !prevAt.hasOwnProperty("En cours") && rows.length && rows[0].title === "En cours") ri = 0
             colIndex = o
             rowIndex = Math.max(0, Math.min(ri, rows.length - 1))
         }
@@ -159,9 +161,9 @@ Window {
     // rangées du catalogue lues une fois par chargement ; « En cours » ajoutée devant (seule recalculée au retrait)
     property var movieBase: catalog.movieRows
     property var seriesBase: catalog.seriesRows
-    readonly property var rows: page === 5 ? catalog.searchRows
-        : page === 1 ? catalog.movieContinue.concat(movieBase)
-        : page === 2 ? catalog.seriesContinue.concat(seriesBase) : []
+    readonly property var contRows: page === 1 ? catalog.movieContinue : page === 2 ? catalog.seriesContinue : []
+    readonly property var baseRows: page === 5 ? catalog.searchRows : page === 1 ? movieBase : page === 2 ? seriesBase : []
+    readonly property var rows: contRows.concat(baseRows)       // (navigation : « En cours » puis le catalogue)
 
     Connections {
         target: catalog
@@ -771,19 +773,14 @@ Window {
                 }
 
                 // -------- Films / Séries : rangées d'affiches
-                ListView {
-                    id: rowsView
-                    anchors.fill: parent
-                    visible: (page === 1 || page === 2 || page === 5) && !catalog.loading && area !== "all"
-                    model: rows
-                    currentIndex: rowIndex
-                    spacing: 30; clip: true
-                    highlightMoveDuration: 250
-                    preferredHighlightBegin: 0; preferredHighlightEnd: 200
-                    highlightRangeMode: ListView.ApplyRange
-                    delegate: Column {
+                // « En cours » en tête de liste, à part des rangées du catalogue (09/12) : retirer une affiche ou
+                // arrêter une lecture ne reconstruit que cette rangée (avant : toutes, plusieurs secondes figées)
+                Component {
+                    id: rowComp
+                    Column {
                         id: rowItem
-                        property int r: index
+                        property int r: 0
+                        property var rowData: ({items: []})
                         width: rowsView.width; spacing: 14
                         Rectangle {
                             property bool tsel: rowItem.r === rowIndex && area === "rowtitle"
@@ -791,15 +788,15 @@ Window {
                             color: tsel ? "white" : "transparent"
                             Text {
                                 id: titleTxt; x: 14; y: 5
-                                text: modelData.title + ((modelData.total || 0) > 7
-                                      ? "   ·  Tout (" + modelData.total + ")  ›" : "")
+                                text: rowData.title + ((rowData.total || 0) > 7
+                                      ? "   ·  Tout (" + rowData.total + ")  ›" : "")
                                 color: parent.tsel ? "black" : fg; font.pixelSize: 30; font.weight: Font.DemiBold
                             }
                         }
                         ListView {
                             width: parent.width; height: 380
                             orientation: ListView.Horizontal; spacing: 24
-                            model: modelData.items
+                            model: rowData.items
                             currentIndex: col(rowItem.r)
                             highlightMoveDuration: 200
                             preferredHighlightBegin: 0; preferredHighlightEnd: width * 0.7
@@ -847,6 +844,40 @@ Window {
                                 }
                             }
                         }
+                    }
+                }
+                Component {
+                    id: contHeader
+                    Item {
+                        width: rowsView.width; height: (hl.item ? hl.item.height : 0) + 30
+                        Loader {
+                            id: hl; width: parent.width; sourceComponent: rowComp
+                            onLoaded: { item.r = 0; item.rowData = Qt.binding(function() { return contRows[0] || ({items: []}) }) }
+                        }
+                    }
+                }
+                ListView {
+                    id: rowsView
+                    anchors.fill: parent
+                    visible: (page === 1 || page === 2 || page === 5) && !catalog.loading && area !== "all"
+                    model: baseRows
+                    header: contRows.length ? contHeader : null
+                    currentIndex: rowIndex - contRows.length
+                    onCurrentIndexChanged: if (currentIndex < 0) positionViewAtBeginning()
+                    // (rangée « En cours » apparue ou changée : remise en vue si elle est sélectionnée)
+                    function showHead() { if (rowIndex < contRows.length) positionViewAtBeginning() }
+                    onHeaderItemChanged: Qt.callLater(showHead)
+                    onVisibleChanged: if (visible) Qt.callLater(showHead)
+                    spacing: 30; clip: true
+                    highlightMoveDuration: 250
+                    preferredHighlightBegin: 0; preferredHighlightEnd: 200
+                    highlightRangeMode: ListView.ApplyRange
+                    delegate: Loader {
+                        width: rowsView.width
+                        sourceComponent: rowComp
+                        property int rr: index + contRows.length
+                        property var rd: modelData
+                        onLoaded: { item.r = Qt.binding(function() { return rr }); item.rowData = Qt.binding(function() { return rd }) }
                     }
                 }
 

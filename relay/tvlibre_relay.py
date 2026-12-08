@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import http.client, urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.24.29"
+VERSION = "1.24.30"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -2582,6 +2582,28 @@ WIFI_REFUS = "/var/lib/tvlibre/wifi-24-refuse"
 WIFI_STALLS_LOCKED = [0]                       # blocages récents de la puce malgré le verrou (déclenche le 2,4 GHz)
 
 
+def _net_note(msg):
+    log("réseau :", msg)
+    try:
+        with open(NET_LOG, "a") as f:
+            f.write(time.strftime("%d/%m %H:%M:%S ") + msg + "\n")
+        if os.path.getsize(NET_LOG) > 400_000:
+            os.replace(NET_LOG, NET_LOG + ".1")
+    except OSError:
+        pass
+
+
+def net_guard_forever():
+    """Le gardien ne doit jamais s'arrêter (08/12 23:20 : une erreur l'a arrêté, plus aucune reprise du Wi-Fi)"""
+    while True:
+        try:
+            net_guard_loop()
+        except Exception as e:
+            import traceback
+            log("réseau : gardien arrêté par une erreur, relancé dans 10 s :", e, traceback.format_exc()[-600:])
+            time.sleep(10)
+
+
 def _wifi_con():
     act = sh(["nmcli", "-t", "-f", "NAME,TYPE,DEVICE", "connection", "show", "--active"])
     return next((l.rsplit(":", 2)[0] for l in act.splitlines() if l.endswith(":wlan0")), None)
@@ -2839,7 +2861,43 @@ def free_account(keep_pid=0, hosts=()):
     res = {"hotes": len(ips), "fermees": sorted(set(closed)), "restantes": sorted(set(left)),
            "fournisseur": account_status()}
     log("compte occupé (458) : vérification", json.dumps(res, ensure_ascii=False))
+    fz = res["fournisseur"] or {}
+    if not res["restantes"] and isinstance(fz.get("actives"), int) and fz["actives"] >= (fz.get("max") or 1):
+        threading.Thread(target=ghost_recover, daemon=True).start()
     return res
+
+
+def ghost_recover():
+    """Place prise chez le fournisseur alors que plus rien n'est ouvert ici : connexion fantôme, restée sur l'ancien
+    serveur VPN après un changement (le fournisseur la garde de longues minutes). Retour une fois sur l'ancien serveur :
+    les paquets du fournisseur pour cette connexion y reviennent, le Raspberry la refuse net, la place se libère."""
+    now = time.time()
+    prev = PANNE.get("prev_host") or ""
+    if not prev or now - PANNE.get("prev_t", 0) > 1800 or now - PANNE.get("ghost_try", 0) < 600:
+        return
+    if not PANNE["lock"].acquire(blocking=False):
+        return
+    try:
+        PANNE["ghost_try"] = now
+        cur = _vpn_host()
+        if cur == prev:
+            return
+        log("compte occupé : place fantôme probable sur l'ancien serveur VPN %s, retour dessus pour la libérer" % prev)
+        sh(["nordvpn", "connect", prev.split(".")[0]], timeout=90)
+        for i in range(12):
+            time.sleep(5)
+            st = account_status()
+            if isinstance(st.get("actives"), int) and st["actives"] < st.get("max", 1):
+                log("compte occupé : place libérée après %d s sur %s" % ((i + 1) * 5, prev))
+                break
+        else:
+            log("compte occupé : place toujours prise sur %s, on y reste (le fournisseur la libérera)" % prev)
+        if not (_tcp_ok("1.1.1.1", 443) or _tcp_ok("8.8.8.8", 443)):
+            log("compte occupé : %s ne répond plus, retour sur %s" % (prev, cur))
+            sh(["nordvpn", "connect", cur.split(".")[0]], timeout=90)
+        PANNE["prev_host"] = ""
+    finally:
+        PANNE["lock"].release()
 
 
 # ---------------------------------------------------------------- WireGuard : l'app joint le Raspberry de partout
@@ -4260,7 +4318,8 @@ def dns_pin_loop():
 
 
 # ---------------------------------------------------------------- panne de flux : VPN ou fournisseur ?
-PANNE = {"lock": threading.Lock(), "last_switch": 0.0, "last_notice": 0.0, "last": None}
+PANNE = {"lock": threading.Lock(), "last_switch": 0.0, "last_notice": 0.0, "last": None, "prev_host": "", "prev_t": 0.0,
+         "ghost_try": 0.0}
 
 
 def _tcp_ok(host, port, timeout=3.0):
@@ -4284,9 +4343,37 @@ def _vpn_host():
     return m.group(1) if m else ""
 
 
+def _box_ok():
+    gw = re.search(r"default via (\S+) dev (wlan0|eth\d)", sh(["ip", "-4", "route", "show", "table", "main"]))
+    return bool(gw) and subprocess.run(["ping", "-c", "1", "-W", "2", gw.group(1)], capture_output=True,
+                                       timeout=5).returncode == 0
+
+
+def _direct_ok():
+    """Internet de la maison hors VPN : une des adresses épinglées hors VPN (Netplus) répond-elle ?"""
+    try:
+        ips = [l.split()[0] for l in open("/etc/hosts") if DIRECT_MARK in l]
+    except OSError:
+        ips = []
+    return any(_tcp_ok(ip, 443, 3) for ip in ips[:3]) if ips else None
+
+
+def _vpn_same():
+    """Même serveur NordVPN, reconnecté : même adresse de sortie ; les anciennes connexions au fournisseur qui
+    reviennent par ce serveur sont refusées net par le Raspberry, le fournisseur libère la place tout de suite
+    (un autre serveur la laisse occupée de longues minutes : 458 « compte déjà utilisé », vu le 09/12 00:06)"""
+    host = _vpn_host()
+    if not host:
+        return "", False
+    sh(["nordvpn", "connect", host.split(".")[0]], timeout=90)
+    time.sleep(3)
+    return host, (_tcp_ok("1.1.1.1", 443) or _tcp_ok("8.8.8.8", 443)) and _dns_ok()
+
+
 def _vpn_switch():
     """Autre serveur NordVPN du même pays (pas le même que l'actuel)"""
     old = _vpn_host()
+    PANNE["prev_host"], PANNE["prev_t"] = old, time.time()
     sh(["nordvpn", "connect", vpn_country()], timeout=90)
     new = _vpn_host()
     m = re.match(r"([a-z]+)(\d+)\.", old)
@@ -4336,7 +4423,15 @@ def diagnose_outage(source=""):
                 api = b"user_info" in urllib.request.urlopen(req, timeout=8).read(4096)
             except Exception:
                 api = False
+        box = direct = None
         if not tunnel or not dns:
+            box = _box_ok()
+            direct = _direct_ok() if box else False
+        if box is False:
+            verdict = "wifi"                         # (le Wi-Fi du Raspberry : le gardien du réseau s'en charge)
+        elif direct is False:
+            verdict = "internet"                     # (la box n'a plus internet : changer de VPN ne sert à rien)
+        elif not tunnel or not dns:
             verdict = "vpn"
         elif not iptv:
             verdict = "route"
@@ -4344,12 +4439,23 @@ def diagnose_outage(source=""):
             verdict = "fournisseur" if api else "compte"
         remede = "aucun"
         now = time.time()
-        if verdict in ("vpn", "route"):
+        if verdict in ("wifi", "internet"):
+            remede = "attente (Wi-Fi du Raspberry)" if verdict == "wifi" else "attente (internet de la box coupé)"
+            if now - PANNE["last_notice"] > 120:
+                PANNE["last_notice"] = now
+                _tv_notice("Wi-Fi du Raspberry coupé, reprise automatique" if verdict == "wifi"
+                           else "Internet de la box coupé, reprise dès son retour")
+        elif verdict in ("vpn", "route"):
             if now - PANNE["last_switch"] > 600:
                 PANNE["last_switch"] = now
-                _tv_notice("Connexion lente : changement de serveur VPN…")
-                old, new = _vpn_switch()
-                remede = "serveur VPN %s → %s" % (old or "?", new or "?")
+                # d'abord le même serveur (même adresse de sortie : pas de place fantôme chez le fournisseur)
+                host, ok = _vpn_same() if verdict == "vpn" else ("", False)
+                if ok:
+                    remede = "même serveur VPN %s reconnecté" % host
+                else:
+                    _tv_notice("Connexion lente : changement de serveur VPN…")
+                    old, new = _vpn_switch()
+                    remede = "serveur VPN %s → %s" % (old or "?", new or "?")
             else:
                 remede = "VPN déjà changé il y a moins de 10 min"
         elif now - PANNE["last_notice"] > 120:
@@ -4358,11 +4464,13 @@ def diagnose_outage(source=""):
                        else "Le compte IPTV ne répond plus, nouvel essai en cours")
             remede = "essais espacés"
         res = {"verdict": verdict, "tunnel": tunnel, "dns": dns, "iptv": iptv, "compte": api, "remede": remede,
+               "box": box, "internet_direct": direct,
                "source": source, "duree_s": round(time.time() - t0, 1), "t": now}
         PANNE["last"] = res
-        log("panne de flux (%s) : verdict %s · tunnel %s, DNS %s, serveur IPTV %s, compte %s · remède : %s" % (
+        log("panne de flux (%s) : verdict %s · tunnel %s, DNS %s, serveur IPTV %s, compte %s%s · remède : %s" % (
             source, verdict, "ok" if tunnel else "HS", "ok" if dns else "HS", "ok" if iptv else "HS",
-            "ok" if api else "HS", remede))
+            "ok" if api else "HS", "" if box is None else ", box %s, internet hors VPN %s" % (
+                "ok" if box else "HS", "?" if direct is None else ("ok" if direct else "HS")), remede))
         return res
     finally:
         PANNE["lock"].release()
@@ -5522,7 +5630,7 @@ def main():
     threading.Thread(target=cec_listen_loop, daemon=True).start()
     threading.Thread(target=direct_bypass_loop, daemon=True).start()
     threading.Thread(target=survival_setup, daemon=True).start()
-    threading.Thread(target=net_guard_loop, daemon=True).start()
+    threading.Thread(target=net_guard_forever, daemon=True).start()
     # Journaux gardés d'un démarrage à l'autre : après un plantage du Pi, on voit ce qui l'a précédé
     if not os.path.isdir("/var/log/journal"):
         try:

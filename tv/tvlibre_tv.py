@@ -302,13 +302,13 @@ class Catalog(QObject):
                 "ext": v.get("container_extension") or "mp4", "kind": "movie", "added": int(v.get("added") or 0)})
         self._all_movies = sum(rows.values(), [])
         recent = sorted(self._all_movies, key=lambda m: -m["added"])[:40]
-        # rangées : les 100 premiers pour la fluidité ; la catégorie entière via « Tout (N) » (nom de la rangée)
+        # rangées : les 30 premiers pour la fluidité (09/12 : 100, l'interface se figeait 13 s à l'ouverture des Films) ; la catégorie entière via « Tout (N) » (nom de la rangée)
         self._full = {}
         self._movie_rows = [{"title": "Ajoutés récemment", "items": recent, "total": len(recent), "key": "m:recent"}]
         self._full["m:recent"] = recent
         for k, v in rows.items():
             self._full["m:" + k] = v
-            self._movie_rows.append({"title": vcats.get(k, "Films"), "items": v[:100], "total": len(v), "key": "m:" + k})
+            self._movie_rows.append({"title": vcats.get(k, "Films"), "items": v[:30], "total": len(v), "key": "m:" + k})
         scats = {str(c["category_id"]): c.get("category_name") for c in (self.xt.api("get_series_categories") or [])}
         series = self.xt.api("get_series") or []
         srows = {}
@@ -319,7 +319,7 @@ class Catalog(QObject):
         self._series_rows = []
         for k, v in srows.items():
             self._full["s:" + k] = v
-            self._series_rows.append({"title": scats.get(k, "Séries"), "items": v[:100], "total": len(v), "key": "s:" + k})
+            self._series_rows.append({"title": scats.get(k, "Séries"), "items": v[:30], "total": len(v), "key": "s:" + k})
 
     def _load_fallback(self):
         """Liste Netplus (M3U) : repli pour les chaînes de la grille"""
@@ -2945,7 +2945,7 @@ class Player(QObject):
             WATCH.save(it["kind"] + ":" + it["id"], {"kind": it["kind"], "item": it, "pos": self._pos, "dur": self._dur, "t": time.time()})
             print("arrêt : %s « %s » à %d:%02d sur %d:%02d" % (it["kind"], it.get("name", ""), self._pos // 60, self._pos % 60,
                                                              self._dur // 60, self._dur % 60), flush=True)
-            self.progressSaved.emit()
+            QTimer.singleShot(1500, self.progressSaved.emit)   # (après le retour au menu, pas pendant)
         if self.mpv:
             # sans attendre mpv (serveur muet, mpv occupé : le retour au menu ne doit jamais rester bloqué)
             self.mpv.send(["set_property", "mute", True])
