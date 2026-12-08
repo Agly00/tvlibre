@@ -759,7 +759,7 @@ def _sh(cmd, timeout=5):
 
 def _mask(u):
     u = re.sub(r"/(live|movie|series|timeshift)/[^/]+/[^/]+/", r"/\1/***/***/", u or "")
-    return re.sub(r"tok_[A-Za-z0-9._~-]+", "tok_***", u)          # (jeton Netplus : jamais hors du Raspberry)
+    return re.sub(r"tok_[^/\s'\"]+", "tok_***", u)          # (jeton Netplus : jamais hors du Raspberry)
 
 
 class Probe:
