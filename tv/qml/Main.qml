@@ -14,7 +14,7 @@ Window {
     // vidéo seule, sans recomposition ; flashs noirs et saccades vus avec l'interface transparente au-dessus)
     readonly property bool overlayNeeded: mode === "menu" || tracksOpen || bannerVisible || player.paused || remote.updateReady
                                           || noticeText !== "" || remote.standby || !player.playing
-                                          || volBox.opacity > 0 || toast !== "" || vodBusy
+                                          || volBox.opacity > 0 || toast !== "" || vodBusy || browsing
     // (les coupures en série du 29/11 venaient de l'affichage direct, désactivé depuis dans run.sh)
     // (retrait de l'interface désactivé : coupures irrégulières, deux fois le 29/11, même sans affichage direct)
     title: "TV Libre"
@@ -259,12 +259,50 @@ Window {
         player.play(list[i]); mode = "live"; showBanner()
     }
 
+    // ------------------------------------------------ parcours des chaînes (08/12)
+    // ▲▼ (ou glisser sur le pavé du téléphone) : une liste de chaînes défile par-dessus l'image, la chaîne surlignée
+    // montre son programme dans le bandeau ; OK passe dessus. Chaîne +/− (téléphone) : changement direct.
+    property bool browsing: false
+    property var browseList: []
+    property int browseIndex: 0
+    Timer { id: browseTimer; interval: 8000; onTriggered: browsing = false }
+    function browseMove(d) {
+        if (!browsing) { browseList = liveList; browseIndex = liveIndex; browsing = true }
+        if (!browseList.length) return
+        browseIndex = (browseIndex + d + browseList.length) % browseList.length
+        browseTimer.restart(); showBanner()
+    }
+    function browseTo(num) {
+        if (mode !== "live") return
+        var lists = [liveList, catalog.allChannels]
+        for (var l = 0; l < lists.length; l++)
+            for (var i = 0; i < lists[l].length; i++)
+                if (String(lists[l][i].num) === String(num)) {
+                    if (!browsing && lists[l] === liveList && i === liveIndex) return   // (chaîne déjà regardée)
+                    browseList = lists[l]; browseIndex = i; browsing = true
+                    browseTimer.restart(); showBanner(); return
+                }
+    }
+    function browseOk() {
+        browsing = false; browseTimer.stop()
+        if (browseList === liveList && browseIndex === liveIndex) return
+        playLive(browseList, browseIndex)
+    }
+    function zapBy(d) {
+        browsing = false
+        if (liveList.length < 2) return
+        liveIndex = (liveIndex + d + liveList.length) % liveList.length
+        player.play(liveList[liveIndex]); showBanner()
+    }
+    Connections { target: remote; function onBrowseRequest(n) { browseTo(n) } }
+
     function liveKey(k) {
         if (k === "up" || k === "down") {
-            if (liveList.length < 2) return
-            liveIndex = (liveIndex + (k === "up" ? 1 : -1) + liveList.length) % liveList.length
-            player.play(liveList[liveIndex]); showBanner()
+            browseMove(k === "up" ? 1 : -1)
+        } else if (k === "chup" || k === "chdown") {
+            zapBy(k === "chup" ? 1 : -1)
         } else if (k === "left" || k === "right") {
+            browsing = false
             var n = catalog.groups.length
             if (n < 2) return
             groupIndex = (groupIndex + (k === "left" ? -1 : 1) + n) % n
@@ -272,9 +310,13 @@ Window {
         } else if (k === "play") {
             startOver(liveList[liveIndex])
         } else if (k === "ok") {
+            if (browsing) { browseOk(); return }
             bannerVisible ? bannerTimer.stop() : null
             bannerVisible = !bannerVisible
+        } else if (k === "back" && browsing) {
+            browsing = false; browseTimer.stop()
         } else if (k === "back" || k === "menu") {
+            browsing = false
             player.stop(); mode = "menu"; page = 0; area = "grid"      // menus : la chaîne s'arrête net
         }
     }
@@ -950,15 +992,46 @@ Window {
             }
         }
 
+        // ------------------------------------------------ liste des chaînes en parcours (au-dessus du bandeau)
+        Rectangle {
+            id: browsePanel
+            visible: mode === "live" && browsing && browseList.length > 0
+            x: parent.width - width - 110; y: 60; width: 640; height: 7 * 96 + 24; radius: 26
+            color: "#e6141418"
+            Column {
+                x: 12; y: 12; width: parent.width - 24
+                Repeater {
+                    model: 7
+                    Rectangle {
+                        property int idx: (browseIndex + (3 - index) + browseList.length * 3) % Math.max(1, browseList.length)   // (▲ = chaîne suivante, affichée au-dessus)
+                        property var c: browseList[idx] || ({})
+                        property bool cur: index === 3
+                        width: parent.width; height: 96; radius: 16
+                        color: cur ? "#ffffff" : "transparent"
+                        opacity: cur ? 1 : (index === 0 || index === 6 ? 0.45 : 0.8)
+                        Rectangle {
+                            x: 12; y: 12; width: 104; height: 72; radius: 10; color: "#000000"
+                            Image { anchors.fill: parent; anchors.margins: 8; fillMode: Image.PreserveAspectFit; source: imgUrl(c.logo || "") }
+                        }
+                        Text { x: 132; y: 14; width: parent.width - 150; elide: Text.ElideRight
+                               text: (c.num ? c.num + "   " : "") + (c.name || ""); font.pixelSize: 28; font.weight: Font.DemiBold
+                               color: cur ? "#111" : fg }
+                        Text { x: 132; y: 54; width: parent.width - 150; elide: Text.ElideRight
+                               text: epg(c.id || "").now || ""; font.pixelSize: 22; color: cur ? "#444" : dim }
+                    }
+                }
+            }
+        }
+
         // ------------------------------------------------ bandeau du direct
         Rectangle {
             id: liveBanner
-            visible: mode === "live" && bannerVisible
+            visible: mode === "live" && (bannerVisible || browsing)
             anchors.bottom: parent.bottom; anchors.bottomMargin: 50
             anchors.horizontalCenter: parent.horizontalCenter
             width: 1700; height: 220; radius: 30
             color: "#e6141418"
-            property var ch: liveList[liveIndex] || ({})
+            property var ch: browsing ? (browseList[browseIndex] || ({})) : (liveList[liveIndex] || ({}))
             property var e: epg(ch.id || "")
             Rectangle {
                 x: 30; y: 30; width: 260; height: 160; radius: 18
@@ -972,7 +1045,9 @@ Window {
                     spacing: 18
                     Text { text: liveBanner.ch.num || ""; color: accent; font.pixelSize: 34; font.weight: Font.Bold }
                     Text { text: liveBanner.ch.name || ""; color: fg; font.pixelSize: 34; font.weight: Font.Bold }
-                    Text { text: (catalog.groups[groupIndex] || {}).name || ""; color: dim; font.pixelSize: 24; anchors.bottom: parent.bottom; anchors.bottomMargin: 4 }
+                    Text { text: browsing ? "Aperçu  ·  OK pour regarder" : ((catalog.groups[groupIndex] || {}).name || "")
+                           color: browsing ? accent : dim; font.pixelSize: 24; font.weight: browsing ? Font.DemiBold : Font.Normal
+                           anchors.bottom: parent.bottom; anchors.bottomMargin: 4 }
                     Text { text: player.source; color: accent; font.pixelSize: 24; anchors.bottom: parent.bottom; anchors.bottomMargin: 4 }
                 }
                 Text { text: liveBanner.e.now || " "; color: fg; font.pixelSize: 30; width: parent.width; elide: Text.ElideRight }

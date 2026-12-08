@@ -2984,6 +2984,7 @@ class Remote(QObject):
     searchRequest = Signal(str)
     # télécommande adaptative du téléphone : ce que la télé montre, et les commandes propres à chaque écran
     episodeRequest = Signal(int)
+    browseRequest = Signal(str)          # chaîne centrée dans la liste du téléphone : aperçu sur la télé
     zapRequest = Signal(int)
     mireRequest = Signal()
     stopRequest = Signal()
@@ -3251,7 +3252,36 @@ def serve_remote(remote, player, port=8091):
                 self.end_headers()
                 self.wfile.write(body)
                 return
-            if u.path == "/key" and q.get("k") in ("up", "down", "left", "right", "ok", "back", "play", "menu"):
+            if u.path == "/chaines":
+                # liste des chaînes pour la télécommande du téléphone (même ordre et mêmes numéros que la télé) ;
+                # programme en cours seulement s'il est déjà connu (aucune demande au fournisseur ici)
+                cat = getattr(remote, "catalog", None)
+                out = []
+                for g in (cat._groups if cat else []):
+                    out.append({"groupe": g["name"], "chaines": [
+                        {"num": str(c.get("num") or ""), "nom": c.get("name") or "",
+                         "maintenant": ((cat._epg.get(c.get("id")) or {}).get("now") or "") if cat else ""}
+                        for c in cat._channels.get(g["id"], [])]})
+                return self.reply(200, out)
+            if u.path == "/logo" and q.get("n"):
+                # logo gardé sur la carte du Pi : le téléphone ne va pas le chercher chez le fournisseur (règle stricte)
+                cat = getattr(remote, "catalog", None)
+                c = next((c for c in (cat._flat if cat else []) if str(c.get("num")) == q["n"]), None)
+                loc = logo_pick(c.get("logos") or [c.get("logo_src") or ""]) if c else ""
+                if loc.startswith("file://") and os.path.exists(loc[7:]):
+                    body = open(loc[7:], "rb").read()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Cache-Control", "max-age=86400")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                return self.reply(404, {"error": "pas de logo gardé"})
+            if u.path == "/parcours" and q.get("n"):
+                remote.browseRequest.emit(q["n"])
+                return self.reply(200, {"ok": True})
+            if u.path == "/key" and q.get("k") in ("up", "down", "left", "right", "ok", "back", "play", "menu", "chup", "chdown"):
                 LAST_KEY[0] = time.monotonic()
                 if q["k"] in ("back", "menu"):
                     ESCAPE_KEY[0] = time.monotonic()
