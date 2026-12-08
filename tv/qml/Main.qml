@@ -1156,15 +1156,14 @@ Window {
             highlightRangeMode: ListView.StrictlyEnforceRange
             preferredHighlightBegin: liveBanner.y + 30
             preferredHighlightEnd: liveBanner.y + 30 + 160
-            highlightMoveDuration: 140; highlightMoveVelocity: -1
+            // sans animation (09/12 : lent et saccadé sur le Pi, chaque image de l'interface est copiée vers l'écran)
+            highlightMoveDuration: 0; highlightMoveVelocity: -1
             cacheBuffer: 400
             // à l'ouverture : calée tout de suite sur la chaîne regardée (sans défiler depuis la première)
             // (un changement de liste remet l'index à 0 sans repasser par la liaison : on la rétablit)
             function sync() {
-                highlightMoveDuration = 0
                 currentIndex = Qt.binding(function() { return browseIndex })
                 positionViewAtIndex(browseIndex, ListView.SnapPosition)
-                highlightMoveDuration = 140
             }
             onVisibleChanged: if (visible) Qt.callLater(sync)
             onModelChanged: Qt.callLater(sync)

@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import http.client, urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.24.27"
+VERSION = "1.24.28"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -2578,39 +2578,58 @@ def _wnm_frames():
     return len(re.findall(r"Unknown Frame: category 0xa", sh(["dmesg"], timeout=10)))
 
 
-WIFI_REFUS = "/var/lib/tvlibre/wifi-verrou-refuse"
+WIFI_REFUS = "/var/lib/tvlibre/wifi-24-refuse"
+
+
+def _wifi_con():
+    act = sh(["nmcli", "-t", "-f", "NAME,TYPE,DEVICE", "connection", "show", "--active"])
+    return next((l.rsplit(":", 2)[0] for l in act.splitlines() if l.endswith(":wlan0")), None)
 
 
 def wifi_harden():
-    """Stabilisation du Wi-Fi (09/12), sans matériel :
-    1. pays réglementaire CH : la puce ne tente plus, toutes les 30 min, des canaux qu'elle refuse (« set chanspec fail »)
-    2. Raspberry accroché à la borne de la box (BSSID) : NetworkManager ne cherche plus d'autre borne en arrière-plan
-       et ne suit plus les demandes de changement de borne qui ont précédé les coupures.
-    Le verrou est annulé de lui-même si la box n'est plus jointe pendant 90 s dans les 3 min qui suivent."""
+    """Stabilisation du Wi-Fi (09/12), sans matériel. Preuves du 08/12 : le Raspberry reste associé à la box (même
+    borne 5 GHz, -42 dBm) mais sa puce cesse de passer les données (« puce figée », -110 : jusqu'à 4 fois en 5 min),
+    alors que le téléphone tient sur le même réseau. La puce de ce Raspberry est connue pour être plus stable en
+    2,4 GHz, et la box y a une borne du même nom (débit largement suffisant pour la télé). Donc :
+    1. pays réglementaire CH (la puce ne tente plus des canaux qu'elle refuse) ;
+    2. IPv6 coupé aussi côté NetworkManager (il est coupé dans le système : NetworkManager réessayait toutes les 2 s) ;
+    3. Raspberry accroché à la borne 2,4 GHz de la box.
+    Annulé de lui-même si la box n'est plus jointe pendant 90 s dans les 3 min qui suivent."""
     sh(["iw", "reg", "set", "CH"])
-    if not shutil.which("nmcli") or os.path.exists(WIFI_REFUS):
-        NET_STATE["verrou"] = "non" if os.path.exists(WIFI_REFUS) else ""
+    if not shutil.which("nmcli"):
         return
-    act = sh(["nmcli", "-t", "-f", "NAME,TYPE,DEVICE", "connection", "show", "--active"])
-    con = next((l.rsplit(":", 2)[0] for l in act.splitlines() if l.endswith(":wlan0")), None)
-    m = re.search(r"Connected to ([0-9a-f:]{17})", sh(["iw", "dev", "wlan0", "link"]))
-    if not con or not m:
+    con = _wifi_con()
+    if not con:
         return
-    bssid = m.group(1).upper()
+    if sh(["nmcli", "-g", "ipv6.method", "connection", "show", con]).strip() != "disabled":
+        sh(["nmcli", "connection", "modify", con, "ipv6.method", "disabled"], timeout=20)
+        _net_note("Wi-Fi : IPv6 coupé côté NetworkManager (connexion %s)" % con)
+    if os.path.exists(WIFI_REFUS):
+        NET_STATE["verrou"] = "non"
+        return
     cur = sh(["nmcli", "-g", "802-11-wireless.bssid", "connection", "show", con]).replace("\\", "").strip().upper()
-    if cur == bssid:
-        NET_STATE["verrou"] = bssid
+    ssid = sh(["nmcli", "-g", "802-11-wireless.ssid", "connection", "show", con]).strip()
+    target = None
+    for l in sh(["nmcli", "-t", "-f", "BSSID,SSID,FREQ,SIGNAL", "device", "wifi", "list"], timeout=30).splitlines():
+        f = l.replace("\\:", "-").split(":")
+        if len(f) == 4 and f[1] == ssid and f[2].startswith("24") and int(re.sub(r"\D", "", f[3]) or 0) >= 50:
+            target = f[0].replace("-", ":").upper()
+    if not target:
+        _net_note("Wi-Fi : pas de borne 2,4 GHz de la box assez forte, rien changé")
+        return
+    if cur == target:
+        NET_STATE["verrou"] = target
         return
     if cur:
         return                                         # (verrou posé à la main sur une autre borne : on n'y touche pas)
     try:
         st = json.loads(urllib.request.urlopen("http://127.0.0.1:8091/state", timeout=3).read())
-        if st.get("playing"):
+        if st.get("playing") and not st.get("standby"):
             return                                     # (pas pendant une lecture : la reconnexion coupe ~5 s)
     except Exception:
         pass
-    _net_note("Wi-Fi : accroché à la borne %s de la box (connexion %s)" % (bssid, con))
-    sh(["nmcli", "connection", "modify", con, "802-11-wireless.bssid", bssid], timeout=20)
+    _net_note("Wi-Fi : passage sur la borne 2,4 GHz de la box %s (connexion %s)" % (target, con))
+    sh(["nmcli", "connection", "modify", con, "802-11-wireless.bssid", target], timeout=20)
     sh(["nmcli", "connection", "up", con], timeout=60)
     lost, t0 = 0, time.time()
     while time.time() - t0 < 180:
@@ -2620,25 +2639,14 @@ def wifi_harden():
                                          capture_output=True, timeout=5).returncode == 0
         lost = 0 if ok else lost + 5
         if lost >= 90:
-            _net_note("Wi-Fi : box injoignable avec le verrou de borne, verrou annulé")
+            _net_note("Wi-Fi : box injoignable sur la borne 2,4 GHz, retour au choix automatique")
             sh(["nmcli", "connection", "modify", con, "802-11-wireless.bssid", ""], timeout=20)
             sh(["nmcli", "connection", "up", con], timeout=60)
             open(WIFI_REFUS, "w").close()
             NET_STATE["verrou"] = "non"
             return
-    NET_STATE["verrou"] = bssid
-    _net_note("Wi-Fi : verrou de borne gardé (box jointe)")
-
-
-def _net_note(msg):
-    log("réseau :", msg)
-    try:
-        with open(NET_LOG, "a") as f:
-            f.write(time.strftime("%d/%m %H:%M:%S ") + msg + "\n")
-        if os.path.getsize(NET_LOG) > 400_000:
-            os.replace(NET_LOG, NET_LOG + ".1")
-    except OSError:
-        pass
+    NET_STATE["verrou"] = target
+    _net_note("Wi-Fi : borne 2,4 GHz gardée (box jointe) · %s" % sh(["iw", "dev", "wlan0", "link"]).replace("\n", " ")[:160])
 
 
 def net_guard_loop():
@@ -2668,7 +2676,8 @@ def net_guard_loop():
         NET_STATE["coupe_depuis"] = round(now - down_since) if (down_since and not ok) else None
         NET_STATE["etape"] = step
         ok_since = (ok_since or now) if ok else None
-        if armed and not hardened and ok_since and now - ok_since > 60:
+        if armed and not hardened and ok and (
+                (ok_since and now - ok_since > 60) or _wifi_stalls() - stalls0 >= 2):
             hardened = True
             try:
                 wifi_harden()
