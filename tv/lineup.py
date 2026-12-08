@@ -147,7 +147,11 @@ def build(channels, excluded=(), moved=None, merged=None, car_ok=None):
     car_ok = set(car_ok or ())
     rank = lambda c: 2 if is_reunion(c) else (1 if is_caribbean(c) else 0)
     for c in sorted(channels, key=rank):
-        if shifted(c["name"]) or is_event(c):
+        if shifted(c["name"]):
+            continue
+        # (08/12 : is_event ici écartait aussi « FR| TF1 | FHD » — deux barres — et toutes les versions de qualité :
+        #  2 flux par chaîne au lieu de 8. Seuls les emplacements vides d'événements sont écartés avant le regroupement.)
+        if re.search(r"^\W*(no event|event\s*\d)", unicodedata.normalize("NFKC", c["name"]), re.I):
             continue
         k, cc = key(c["name"]), c.get("country", "other")
         placed = False
