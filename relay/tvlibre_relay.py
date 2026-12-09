@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import http.client, urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.24.35"
+VERSION = "1.24.36"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -2560,6 +2560,11 @@ def survival_setup():
         r = subprocess.run(["apt-get", "install", "-y", "-q", "python3-numpy"], capture_output=True, timeout=900,
                            env=dict(os.environ, DEBIAN_FRONTEND="noninteractive"))
         log("survie : numpy %s" % ("installé" if r.returncode == 0 else "non installé : " + r.stderr.decode()[-200:]))
+    # gdb : la boîte noire de l'app télé relève l'endroit exact (code de Qt) où l'interface se fige (09/12)
+    if not shutil.which("gdb"):
+        r = subprocess.run(["apt-get", "install", "-y", "-q", "--no-install-recommends", "gdb"], capture_output=True,
+                           timeout=900, env=dict(os.environ, DEBIAN_FRONTEND="noninteractive"))
+        log("survie : gdb %s" % ("installé" if r.returncode == 0 else "non installé : " + r.stderr.decode()[-200:]))
 
 
 def _wifi_stalls():

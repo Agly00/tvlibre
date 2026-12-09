@@ -476,17 +476,22 @@ class Catalog(QObject):
 
     @Property("QVariantList", notify=progressChanged)
     def seriesContinue(self):
-        # « En cours » comme sur le téléphone : une affiche par série, sur l'épisode le plus récent
+        # « En cours » comme sur le téléphone : une affiche par série, sur l'épisode le plus récent. Un épisode vu
+        # jusqu'au bout garde la série dans « En cours », sur l'épisode suivant (09/12 : S01E01 vu en entier depuis la
+        # recherche, la série n'apparaissait nulle part)
         cont, seen = [], set()
-        for v in WATCH.in_progress("episode"):
+        eps = sorted((v for v in WATCH.items.values() if v.get("kind") == "episode" and v.get("pos", 0) > 60),
+                     key=lambda v: -v.get("t", 0))
+        for v in eps:
             it = v.get("item") or {}
             sid = it.get("series")
             if not sid or sid in seen:
                 continue
             seen.add(sid)
+            done = v["pos"] >= v.get("dur", 1) * 0.95
             cont.append({"id": sid, "name": it.get("seriesName") or it.get("name"), "poster": it.get("poster") or "",
-                         "kind": "series", "hue": 0.6, "progress": v["pos"] / max(1, v["dur"]),
-                         "sub": "S%s É%s" % (it.get("season"), it.get("episode"))})
+                         "kind": "series", "hue": 0.6, "progress": 0 if done else v["pos"] / max(1, v["dur"]),
+                         "sub": ("après S%s É%s" if done else "S%s É%s") % (it.get("season"), it.get("episode"))})
         return [{"title": "En cours", "items": cont, "total": len(cont)}] if cont else []
 
     @Slot(str, result="QVariantList")
@@ -1695,12 +1700,30 @@ def stall_watch(app):
     app._stall_timer = t
     main_id = threading.main_thread().ident
 
+    native_t = [0.0]
+
+    def native_stack():
+        """Pile native du fil de l'interface (code de Qt), relevée par gdb en plein blocage : la pile Python ne
+        montre que « main », le temps est passé dans Qt (09/12 : sections affichées en 3 à 13 s)"""
+        try:
+            out = subprocess.run(["gdb", "-p", str(os.getpid()), "-batch", "-nx", "-ex", "thread 1", "-ex", "bt 40"],
+                                 capture_output=True, text=True, timeout=25).stdout
+        except Exception as e:
+            return "gdb indisponible (%s)" % e
+        fr = re.findall(r"^#\d+\s+(?:0x[0-9a-f]+ in )?([^\s(]+)", out, re.M)
+        return " < ".join(fr[:28]) or out[-300:]
+
     def watch():
-        stuck_at, stack, by_key = None, "", False
+        stuck_at, stack, by_key, sampled = None, "", False, None
         while True:
             time.sleep(0.1)
             b = beat[0]
             late = time.monotonic() - b
+            if late > 2.0 and sampled != b and time.monotonic() - native_t[0] > 60 and shutil.which("gdb"):
+                sampled, native_t[0] = b, time.monotonic()
+                nat = native_stack()
+                print("interface bloquée, pile native : %s" % nat, flush=True)
+                PROBE.event("interface lente (pile native)", pile=nat[:1500])
             if late > 0.4:
                 if stuck_at != b:                      # début du blocage : l'endroit du code où l'app est arrêtée
                     stuck_at, by_key = b, time.monotonic() - LAST_KEY[0] < 3
@@ -1726,10 +1749,12 @@ def rescue_watch(beat, main_id):
     while True:
         time.sleep(0.5)
         late = time.monotonic() - beat[0]
-        if late < 3 or time.monotonic() - APP_T0 < 40:
+        # (09/12 : 3 s après Retour relançait l'app à chaque retour au menu, l'interface mettant 4 à 13 s à
+        #  afficher une section : seuils relevés le temps de corriger cette lenteur)
+        if late < 15 or time.monotonic() - APP_T0 < 40:
             continue
         pressed = ESCAPE_KEY[0] > beat[0]
-        if not pressed and late < 20:
+        if not pressed and late < 45:
             continue
         fr = sys._current_frames().get(main_id)
         stack = " < ".join("%s:%d %s" % (os.path.basename(f.filename), f.lineno, f.name)
@@ -2035,6 +2060,13 @@ class Player(QObject):
     @Slot("QVariantMap")
     def play(self, it):
         it = dict(it)
+        # même lecture demandée plusieurs fois de suite (09/12 14:11:18 : épisode suivant lancé 3 fois dans la même
+        # seconde, chaque lancement fermait le précédent chez le fournisseur : erreurs 404, image figée)
+        key = (it.get("kind"), str(it.get("id")), bool(it.get("_from_start")))
+        if self._playing and key == getattr(self, "_last_play", (None,))[0] and time.time() - self._last_play[1] < 3:
+            print("lecture : « %s » déjà demandée il y a moins de 3 s, ignorée" % it.get("name", ""), flush=True)
+            return
+        self._last_play = (key, time.time())
         prev = (self._item or {}).get("kind") if self._playing else None
         self._acct_wait = False
         self._align_cancel()
@@ -2407,6 +2439,8 @@ class Player(QObject):
                 continue
             self._live_st = self._live_state(it, started, idle, now)
             self._rewind_check(it, m, now)
+            if started:
+                self._audio_check(it, m, now)
             err, et = MPV_ERR
             fatal = bool(err) and et >= self._t_load and self.FATAL.search(err) and (
                 (not started and now - self._t_load > 1.5) or (started and idle > 1.5))
@@ -2427,6 +2461,31 @@ class Player(QObject):
     # Retour en arrière après reconnexion : on saute les secondes déjà vues dès qu'elles sont en réserve ; au 3e retour
     # en 2 min, le flux est jugé instable et la chaîne passe au flux suivant (recalé par le son comme d'habitude)
     REWIND_MAX, REWIND_WIN = 3, 120
+
+    # Son absent à la sortie (09/12 BFM TV : piste son décodable, volume 65, pas muet, mais plus aucun son joué
+    # (« audio-pts » indisponible) après une série de reconnexions) : après 6 s sans son joué alors que l'image
+    # avance, la chaîne est rechargée sur le même flux (au plus une fois par minute)
+    def _audio_check(self, it, m, now):
+        if now - getattr(self, "_ao_t", 0) < 2:
+            return
+        self._ao_t = now
+        try:
+            aid = m.get("aid")
+            ap = m.get("audio-pts") if aid not in (None, False, "no") else 0
+        except Exception:
+            return
+        if ap is not None:
+            self._ao_miss = None
+            return
+        if getattr(self, "_ao_miss", None) is None:
+            self._ao_miss = now
+            return
+        if now - self._ao_miss >= 6 and now - getattr(self, "_ao_fix", 0) > 60 and self._cur_url:
+            self._ao_fix, self._ao_miss = now, None
+            print("son : plus rien n'est joué depuis 6 s (piste %s) : chaîne rechargée" % aid, flush=True)
+            PROBE.event("son coupé à la sortie", piste=aid, remede="rechargement")
+            self._t_load = now
+            self.mpv.play(self._cur_url)
 
     def _rewind_check(self, it, m, now):
         seen = getattr(self, "_rw_seen", 0.0)

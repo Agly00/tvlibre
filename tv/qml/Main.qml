@@ -827,19 +827,22 @@ Window {
                                         visible: (modelData.progress || 0) > 0
                                         anchors.bottom: parent.bottom; height: 8; width: parent.width * (modelData.progress || 0); color: accent
                                     }
-                                    // appui long : Retirer d'En cours / Annuler, validé au pavé
-                                    Rectangle {
-                                        visible: sel && holdItem !== null && String(holdItem.id) === String(modelData.id)
-                                        anchors.fill: parent; color: "#e0101014"
-                                        Column {
-                                            anchors.centerIn: parent; spacing: 14
-                                            Repeater {
-                                                model: ["✕  Retirer", "Annuler"]
-                                                Rectangle {
-                                                    width: 180; height: 58; radius: 12
-                                                    color: holdBtn === index ? "white" : "#2c2c33"
-                                                    Text { anchors.centerIn: parent; text: modelData; font.pixelSize: 24; font.weight: Font.DemiBold
-                                                           color: holdBtn === index ? "#111" : "white" }
+                                    // appui long : Retirer d'En cours / Annuler, validé au pavé (créé seulement à la demande)
+                                    Loader {
+                                        anchors.fill: parent
+                                        active: sel && holdItem !== null && String(holdItem.id) === String(modelData.id)
+                                        sourceComponent: Rectangle {
+                                            color: "#e0101014"
+                                            Column {
+                                                anchors.centerIn: parent; spacing: 14
+                                                Repeater {
+                                                    model: ["✕  Retirer", "Annuler"]
+                                                    Rectangle {
+                                                        width: 180; height: 58; radius: 12
+                                                        color: holdBtn === index ? "white" : "#2c2c33"
+                                                        Text { anchors.centerIn: parent; text: modelData; font.pixelSize: 24; font.weight: Font.DemiBold
+                                                               color: holdBtn === index ? "#111" : "white" }
+                                                    }
                                                 }
                                             }
                                         }
