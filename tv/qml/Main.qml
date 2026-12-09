@@ -163,6 +163,9 @@ Window {
     property var seriesBase: catalog.seriesRows
     readonly property var contRows: page === 1 ? catalog.movieContinue : page === 2 ? catalog.seriesContinue : []
     readonly property var baseRows: page === 5 ? catalog.searchRows : page === 1 ? movieBase : page === 2 ? seriesBase : []
+    // temps d'affichage d'une section (boîte noire : vérifie la lenteur au changement Direct / Films / Séries)
+    property real tPage: 0
+    onPageChanged: { tPage = Date.now(); Qt.callLater(function() { var d = Date.now() - tPage; if (d > 300) console.log("section " + pages[page] + " affichée en " + d + " ms") }) }
     readonly property var rows: contRows.concat(baseRows)       // (navigation : « En cours » puis le catalogue)
 
     Connections {
@@ -739,7 +742,7 @@ Window {
                                 Behavior on scale { NumberAnimation { duration: 120 } }
                                 Image {
                                     anchors.fill: parent; anchors.margins: 26; onStatusChanged: if (status === Image.Error) imgFailed = true; source: imgUrl(modelData.logo || "")
-                                    fillMode: Image.PreserveAspectFit; asynchronous: true; visible: !!modelData.logo
+                                    fillMode: Image.PreserveAspectFit; asynchronous: true; visible: !!modelData.logo; sourceSize.height: 160
                                 }
                                 Text {
                                     visible: !modelData.logo; anchors.centerIn: parent
@@ -810,7 +813,11 @@ Window {
                                     border.width: sel ? 5 : 0; border.color: "white"
                                     scale: sel ? 1.06 : 1
                                     Behavior on scale { NumberAnimation { duration: 120 } }
-                                    Image { anchors.fill: parent; onStatusChanged: if (status === Image.Error) imgFailed = true; source: imgUrl(modelData.poster || ""); fillMode: Image.PreserveAspectCrop; asynchronous: true }
+                                    // affiche décodée à la taille affichée (09/12 : en pleine résolution, des affiches de plusieurs
+                                    // millions de points redimensionnées à chaque image par le rendu logiciel : Films et Séries
+                                    // figés plus de 10 s à l'ouverture)
+                                    Image { anchors.fill: parent; onStatusChanged: if (status === Image.Error) imgFailed = true; source: imgUrl(modelData.poster || ""); fillMode: Image.PreserveAspectCrop; asynchronous: true
+                                            sourceSize.width: 240 }
                                     Text {
                                         visible: !modelData.poster; anchors.fill: parent; anchors.margins: 18
                                         text: modelData.name; color: "white"; wrapMode: Text.WordWrap
@@ -1016,7 +1023,7 @@ Window {
                     id: sPoster
                     x: 20; y: 10; width: 300; height: 450; radius: 16; clip: true
                     color: Qt.hsla(openSeries ? (openSeries.hue || 0.6) : 0.6, 0.35, 0.28, 1)
-                    Image { anchors.fill: parent; fillMode: Image.PreserveAspectCrop; asynchronous: true
+                    Image { anchors.fill: parent; fillMode: Image.PreserveAspectCrop; asynchronous: true; sourceSize.width: 360
                             onStatusChanged: if (status === Image.Error) imgFailed = true; source: imgUrl(seriesInfo.poster || (openSeries ? openSeries.poster || "" : "")) }
                 }
                 Column {
@@ -1116,7 +1123,7 @@ Window {
             Rectangle {
                 x: 30; y: 30; width: 260; height: 160; radius: 18
                 color: liveBanner.ch.logo ? "#000000" : Qt.hsla(liveBanner.ch.hue || 0.6, 0.35, 0.28, 1)
-                Image { anchors.fill: parent; anchors.margins: 22; onStatusChanged: if (status === Image.Error) imgFailed = true; source: imgUrl(liveBanner.ch.logo || ""); fillMode: Image.PreserveAspectFit }
+                Image { anchors.fill: parent; anchors.margins: 22; onStatusChanged: if (status === Image.Error) imgFailed = true; source: imgUrl(liveBanner.ch.logo || ""); fillMode: Image.PreserveAspectFit; sourceSize.height: 160 }
                 Text { visible: !liveBanner.ch.logo; anchors.centerIn: parent; text: liveBanner.ch.name || ""; color: "white"; font.pixelSize: 30; font.weight: Font.Bold }
             }
             Column {
@@ -1215,7 +1222,7 @@ Window {
                     width: 260; height: 160; radius: 18
                     color: modelData.logo ? "#000000" : Qt.hsla(modelData.hue || 0.6, 0.35, 0.28, 1)
                     border.color: cur ? "white" : "transparent"; border.width: 4
-                    Image { anchors.fill: parent; anchors.margins: 22; fillMode: Image.PreserveAspectFit; source: imgUrl(modelData.logo || "") }
+                    Image { anchors.fill: parent; anchors.margins: 22; fillMode: Image.PreserveAspectFit; source: imgUrl(modelData.logo || ""); sourceSize.height: 160 }
                     Text { visible: !modelData.logo; anchors.centerIn: parent; text: modelData.name || ""; color: "white"; font.pixelSize: 26; font.weight: Font.Bold }
                 }
                 // nom des autres chaînes (celui de la chaîne surlignée est dans le bandeau)
@@ -1322,7 +1329,7 @@ Window {
             Row {
                 anchors.fill: parent; anchors.margins: 90; spacing: 60
                 Image {
-                    width: 420; height: 630; fillMode: Image.PreserveAspectCrop; asynchronous: true
+                    width: 420; height: 630; fillMode: Image.PreserveAspectCrop; asynchronous: true; sourceSize.width: 440
                     // (vidée à la fermeture : sinon l'affiche du film précédent restait le temps du chargement)
                     source: area === "detail" ? (detailInfo.cover || (detailItem ? detailItem.poster || "" : "")) : ""
                 }
