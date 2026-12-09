@@ -2121,6 +2121,7 @@ class Player(QObject):
         self._item, self._playing, self._paused = it, True, False
         self.since = time.time()
         self._pos, self._dur = 0.0, 0.0
+        self._pos_last = self._dur_last = 0.0
         self._tpos, self._cache_wait = None, False
         self._live_st, self._live_err = {}, ("", 0.0)
         if it.get("kind") == "live" and len(it.get("streams") or []) > 1:
@@ -2255,6 +2256,8 @@ class Player(QObject):
         def _pos(_n, v):
             self._pos = v or 0.0
             self._tpos = v
+            if v:
+                self._pos_last = v          # (à la fin du fichier, mpv remet la position à 0 avant d'annoncer la fin)
 
         @self.mpv.property_observer("paused-for-cache")
         def _cachew(_n, v):
@@ -2263,6 +2266,8 @@ class Player(QObject):
         @self.mpv.property_observer("duration")
         def _dur(_n, v):
             self._dur = v or 0.0
+            if v:
+                self._dur_last = v
 
         @self.mpv.property_observer("pause")
         def _pause(_n, v):
@@ -2920,18 +2925,25 @@ class Player(QObject):
         elif why.startswith("erreur"):
             self._next_stream()
         elif it.get("kind") in ("movie", "episode", "replay"):
-            near = self._dur > 0 and self._pos >= self._dur - 150
+            # (10/12 : « fin à 0:00 sur 0:00 » : position déjà remise à 0 par mpv, pris pour une fin prématurée,
+            #  l'épisode repartait du début au lieu d'enchaîner ; on prend la dernière position connue)
+            pos = self._pos or getattr(self, "_pos_last", 0.0)
+            dur = self._dur or getattr(self, "_dur_last", 0.0)
+            self._pos, self._dur = pos, dur
+            near = dur > 0 and pos >= dur - 150
             print("fin de lecture : %s « %s » à %d:%02d sur %d:%02d%s" % (
                 it["kind"], it.get("name", ""), self._pos // 60, self._pos % 60, self._dur // 60, self._dur % 60,
                 "" if near else " (fin prématurée : reprise)"), flush=True)
             PROBE.event("fin de lecture", pos=round(self._pos, 1), dur=round(self._dur, 1), fin_normale=near)
             if near:
+                WATCH.save(it["kind"] + ":" + it["id"], {"kind": it["kind"], "item": it, "pos": dur, "dur": dur, "t": time.time()})
                 if it["kind"] == "episode":
                     self.episodeFinished.emit(dict(it))       # (épisode suivant enchaîné par l'interface)
                 else:
                     self.finished.emit()
-            elif self.mpv:
-                # flux coupé avant la fin : on reprend là où on en était
+            elif self.mpv and it.get("_reprises", 0) < 3:
+                # flux coupé avant la fin : on reprend là où on en était (3 fois au plus)
+                it["_reprises"] = it.get("_reprises", 0) + 1
                 self._t_load = time.time()
                 self.mpv.loadfile(self._url(it), start="%.1f" % max(0, self._pos - 2))
 
