@@ -697,6 +697,35 @@ class Catalog(QObject):
                 self.episodesReady.emit(sid, [], str(e)[:80])
         threading.Thread(target=work, daemon=True).start()
 
+    nextEpisodeReady = Signal("QVariantMap", str)
+
+    @Slot("QVariantMap")
+    def requestNextEpisode(self, cur):
+        """Épisode qui suit celui qui vient de finir (enchaînement automatique, 09/12 : rien ne s'enchaînait, l'écran
+        restait sur « Ouverture de l'épisode… » après la fin). Demandé hors de l'interface."""
+        cur = dict(cur)
+        sid = str(cur.get("series") or "")
+
+        def work():
+            try:
+                hit = self.__dict__.setdefault("_eps", {}).get(sid)
+                eps = hit[1] if hit and time.time() - hit[0] < 900 else self.episodes(sid)
+                self._eps[sid] = (time.time(), eps)
+                ids = [str(e.get("id")) for e in eps]
+                i = ids.index(str(cur.get("id"))) if str(cur.get("id")) in ids else -1
+                if i < 0:
+                    self.nextEpisodeReady.emit({}, "épisode introuvable dans la série")
+                elif i + 1 >= len(eps):
+                    self.nextEpisodeReady.emit({}, "dernier épisode")
+                else:
+                    self.nextEpisodeReady.emit(dict(eps[i + 1]), "")
+            except Exception as e:
+                self.nextEpisodeReady.emit({}, str(e)[:80])
+        if not sid:
+            QTimer.singleShot(0, lambda: self.nextEpisodeReady.emit({}, "série inconnue"))
+            return
+        threading.Thread(target=work, daemon=True).start()
+
     def episodes(self, series_id):
         """Épisodes d'une série, toutes saisons à la suite (appelé hors de l'interface)"""
         if self.demo:
@@ -1951,6 +1980,8 @@ class Player(QObject):
     wakeReady = Signal()
     vodStateChanged = Signal()
     ended = Signal(str)
+    episodeFinished = Signal("QVariantMap")
+    finished = Signal()
     mpvDied = Signal()
     qualityLow = Signal()
     """Une seule lecture à la fois : le compte n'accepte qu'une connexion. Le relais est prévenu (/busy) pour que
@@ -2802,6 +2833,21 @@ class Player(QObject):
             self._next_stream()
         elif why.startswith("erreur"):
             self._next_stream()
+        elif it.get("kind") in ("movie", "episode", "replay"):
+            near = self._dur > 0 and self._pos >= self._dur - 150
+            print("fin de lecture : %s « %s » à %d:%02d sur %d:%02d%s" % (
+                it["kind"], it.get("name", ""), self._pos // 60, self._pos % 60, self._dur // 60, self._dur % 60,
+                "" if near else " (fin prématurée : reprise)"), flush=True)
+            PROBE.event("fin de lecture", pos=round(self._pos, 1), dur=round(self._dur, 1), fin_normale=near)
+            if near:
+                if it["kind"] == "episode":
+                    self.episodeFinished.emit(dict(it))       # (épisode suivant enchaîné par l'interface)
+                else:
+                    self.finished.emit()
+            elif self.mpv:
+                # flux coupé avant la fin : on reprend là où on en était
+                self._t_load = time.time()
+                self.mpv.loadfile(self._url(it), start="%.1f" % max(0, self._pos - 2))
 
     # Films et séries : même principe que l'app iPhone (Remux.swift) et que Kodi (cache lu en avance à plusieurs fois
     # le débit) : grosse réserve lue le plus loin possible devant la lecture, connexion muette coupée vite et reprise

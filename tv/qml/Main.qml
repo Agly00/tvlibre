@@ -425,6 +425,35 @@ Window {
         }
     }
 
+    // Fin d'un épisode : le suivant s'enchaîne ; fin d'un film ou de la série : retour à la fiche (09/12)
+    function leavePlayer() {
+        tracksOpen = false; mode = "menu"
+        if (returnArea === "detail" && detailItem) area = "detail"
+        else if (returnArea === "episodes" && openSeries) area = "episodes"
+        else area = page === 0 ? "rail" : backArea
+        returnArea = ""
+        Qt.callLater(player.stop)
+    }
+    Connections {
+        target: player
+        function onEpisodeFinished(ep) {
+            showToast("Épisode suivant…")
+            catalog.requestNextEpisode(ep)
+        }
+        function onFinished() { if (mode === "vod") leavePlayer() }
+    }
+    Connections {
+        target: catalog
+        function onNextEpisodeReady(ep, err) {
+            if (mode !== "vod") return                       // (sorti entre-temps : on n'enchaîne pas)
+            if (!ep || !ep.id) { showToast(err === "dernier épisode" ? "Fin de la série" : "Épisode suivant introuvable : " + err); leavePlayer(); return }
+            console.log("épisode suivant : S" + ep.season + "E" + ep.episode + " « " + ep.name + " »")
+            if (openSeries && String(openSeries.id) === String(ep.series))
+                for (var i = 0; i < seriesEpisodes.length; i++) if (String(seriesEpisodes[i].id) === String(ep.id)) { epIndex = i; break }
+            player.play(ep); showBanner()
+        }
+    }
+
     function menuKey(k) {
         // Touche Menu : retour direct au rail des sections (Direct, Films…), d'où qu'on soit dans les menus
         if (k === "menu") { detailItem = null; openSeries = null; area = "rail"; return }
