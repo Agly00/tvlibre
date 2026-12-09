@@ -407,7 +407,7 @@ Window {
         }
         if (k === "left" || k === "right") { scrubKey(k === "right" ? 1 : -1); return }
         if (scrubbing && (k === "ok" || k === "play")) { commitScrub(); return }
-        if (scrubbing && k === "back") { scrubbing = false; scrubTimer.stop(); showBanner(); return }
+        if (scrubbing && k === "back") { scrubbing = false; scrubTimer.stop(); player.scrubHold(false); showBanner(); return }
         if (k === "ok" || k === "play") { player.togglePause(); showBanner() }
         else if (k === "down") { trackIndex = 0; tracksOpen = true }
         else if (k === "up") showBanner()
@@ -585,7 +585,7 @@ Window {
     property double scrubLastStep: 0
     function scrubKey(dir) {
         var now = Date.now()
-        if (!scrubbing) { scrubbing = true; scrubPos = player.position }
+        if (!scrubbing) { scrubbing = true; scrubPos = player.position; player.scrubHold(true) }   // (figé tout de suite)
         var held = now - scrubLastKey < 400
         scrubLastKey = now
         if (held && now - scrubLastStep < 200) { scrubTimer.restart(); return }   // (répétition rapide de la touche)

@@ -2992,15 +2992,32 @@ class Player(QObject):
     @Slot(float)
     def seekTo(self, s):
         """Saut à une position absolue (curseur d'avance rapide, curseur du téléphone) : un seul saut, donc une seule
-        nouvelle connexion au fournisseur quand on sort de la réserve"""
+        nouvelle connexion au fournisseur quand on sort de la réserve. La lecture repart si le curseur l'avait figée."""
         s = max(0.0, float(s))
         if self._dur > 0:
             s = min(s, self._dur - 3)
+        print("saut : %d:%02d → %d:%02d" % (self._pos // 60, self._pos % 60, s // 60, s % 60), flush=True)
         PROBE.event("saut", vers=round(s, 1), depuis=round(self._pos, 1))
         if self.mpv:
             self.mpv.send(["seek", s, "absolute+keyframes"])
+            if getattr(self, "_scrub_held", False):
+                self.mpv.send(["set_property", "pause", False])
+        self._scrub_held = False
         self._pos = s
         self.tick.emit()
+
+    @Slot(bool)
+    def scrubHold(self, on):
+        """Curseur déplacé (télé ou téléphone) : lecture figée tout de suite, image et son, jusqu'au saut ou à
+        l'annulation (09/12 : le film continuait pendant qu'on choisissait l'endroit)"""
+        if not self.mpv or not self._playing or (self._item or {}).get("kind") == "live":
+            return
+        if on and not self._paused and not getattr(self, "_scrub_held", False):
+            self._scrub_held = True
+            self.mpv.send(["set_property", "pause", True])
+        elif not on and getattr(self, "_scrub_held", False):
+            self._scrub_held = False
+            self.mpv.send(["set_property", "pause", False])
 
     @Slot(float)
     def seekBy(self, s):
@@ -3426,6 +3443,9 @@ def serve_remote(remote, player, port=8091):
                 if q["k"] in ("back", "menu") and player._playing:
                     print("touche %s pendant la lecture (téléphone)" % q["k"], flush=True)
                 remote.key.emit(q["k"])
+                return self.reply(200, {"ok": True})
+            if u.path == "/scrub":
+                player.scrubHold(q.get("on", "1") == "1")
                 return self.reply(200, {"ok": True})
             if u.path == "/seek" and q.get("to"):
                 try:
