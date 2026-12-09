@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import http.client, urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.24.32"
+VERSION = "1.24.33"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -2609,7 +2609,7 @@ def _wifi_con():
     return next((l.rsplit(":", 2)[0] for l in act.splitlines() if l.endswith(":wlan0")), None)
 
 
-def wifi_harden():
+def wifi_harden(force24=False):
     """Stabilisation du Wi-Fi (09/12), sans matériel. Preuves du 08/12 : le Raspberry reste associé à la box (même
     borne 5 GHz, -42 dBm) mais sa puce cesse de passer les données (« puce figée », -110 : jusqu'à 4 fois en 5 min),
     alors que le téléphone tient sur le même réseau. La puce de ce Raspberry est connue pour être plus stable en
@@ -2645,7 +2645,7 @@ def wifi_harden():
         # recherches de bornes en arrière-plan de NetworkManager semblaient figer la puce). On ne passe en 2,4 GHz
         # que si la puce se fige encore avec ce verrou (3 fois en 10 min).
         NET_STATE["verrou"] = cur
-        if cur == target or not WIFI_STALLS_LOCKED[0]:
+        if cur == target or not (WIFI_STALLS_LOCKED[0] or force24):
             return
         _net_note("Wi-Fi : puce encore figée %d fois en 10 min avec le verrou 5 GHz : essai de la borne 2,4 GHz" % WIFI_STALLS_LOCKED[0])
     # (même pendant une lecture : 09/12 00:20-00:46, la puce 5 GHz se figeait sous la charge du film, coupures de
@@ -2737,6 +2737,20 @@ def net_guard_loop():
         if ok:
             if down_since:
                 _net_note("box de nouveau jointe après %.0f s (étape %s)" % (now - down_since, step))
+                # Coupures à répétition (3 en 10 min) : la puce 5 GHz ne tient pas, passage sur la borne 2,4 GHz.
+                # (09/12 : le compte des « puces figées » lu dans dmesg restait à 0, le tampon du noyau étant saturé
+                #  par d'autres messages ; on compte donc les coupures elles-mêmes)
+                outs = NET_STATE.setdefault("_outs", [])
+                outs.append(now); del outs[:-10]
+                recent = [x for x in outs if now - x < 600]
+                if len(recent) >= 3 and NET_STATE.get("bande") != "2,4 GHz" and not os.path.exists(WIFI_REFUS):
+                    WIFI_STALLS_LOCKED[0] = len(recent)
+                    NET_STATE["_outs"] = []
+                    _net_note("%d coupures en 10 min sur la borne 5 GHz : passage sur la borne 2,4 GHz" % len(recent))
+                    try:
+                        wifi_harden(force24=True)
+                    except Exception as e:
+                        _net_note("Wi-Fi : passage 2,4 GHz impossible (%s)" % e)
             down_since, step = None, 0
             continue
         if down_since is None:
