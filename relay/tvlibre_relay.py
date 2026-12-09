@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import http.client, urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.24.31"
+VERSION = "1.24.32"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -2736,7 +2736,7 @@ def net_guard_loop():
             continue                           # (ping bloqué par le pare-feu du VPN ? on n'agit jamais à l'aveugle)
         if ok:
             if down_since:
-                _net_note("box de nouveau jointe après %.0f s (étape %d)" % (now - down_since, step))
+                _net_note("box de nouveau jointe après %.0f s (étape %s)" % (now - down_since, step))
             down_since, step = None, 0
             continue
         if down_since is None:
@@ -2744,6 +2744,26 @@ def net_guard_loop():
             stalls_at_down = _wifi_stalls()
             continue
         lost = now - down_since
+        # Box injoignable mais Wi-Fi associé et tunnel VPN qui passe (donc la même box, joignable pour le VPN) :
+        # ce n'est pas le Wi-Fi, c'est l'accès au réseau de la maison qui est bloqué (pare-feu du VPN). Relancer le
+        # Wi-Fi ou la puce ne ferait que tout couper (09/12 00:20-01:12 : coupures en boucle, le téléphone ne
+        # joignait plus le Raspberry). Remède : rouvrir le réseau de la maison dans le VPN.
+        if lost >= 10 and "Connected to" in sh(["iw", "dev", "wlan0", "link"]) and (
+                _tcp_ok("1.1.1.1", 443, 2) or _tcp_ok("8.8.8.8", 443, 2)):
+            NET_STATE["cause"] = "lan"
+            if step != "lan":
+                step = "lan"
+                lan = re.search(r"^(\d+\.\d+\.\d+\.\d+/\d+) dev wlan0", sh(["ip", "-4", "route", "show", "table", "main"]), re.M)
+                _net_note("box injoignable mais tunnel VPN joignable : réseau de la maison bloqué par le VPN, réouverture (%s) · %s" % (
+                    lan.group(1) if lan else "?", sh(["nordvpn", "settings"], timeout=20).replace("\n", " | ")[:500]))
+                if shutil.which("nordvpn"):
+                    sh(["nordvpn", "set", "lan-discovery", "on"], timeout=30)
+                    if lan:
+                        sh(["nordvpn", "allowlist", "add", "subnet", lan.group(1)], timeout=30)
+            continue
+        NET_STATE["cause"] = "wifi"
+        if step == "lan":
+            step = 0
         detail = "passerelle %s · %s · noyau : %s" % (gw, sh(["iw", "dev", "wlan0", "link"]).replace("\n", " ")[:160],
                                                        " | ".join(sh(["dmesg"]).splitlines()[-6:])[:600])
         if step == 0 and lost >= 20 and _wifi_stalls() > stalls_at_down:
@@ -3730,6 +3750,15 @@ class DiagMailbox:
                        "--no-pager"], timeout=60)[-30000:]
         if a == "dmesg":
             return sh(["dmesg", "-T"], timeout=30)[-20000:]
+        if a == "diag_vpn":
+            out = "=== nordvpn status ===\n" + sh(["nordvpn", "status"], timeout=20)
+            out += "\n=== nordvpn settings ===\n" + sh(["nordvpn", "settings"], timeout=20)
+            out += "\n=== ip rule ===\n" + sh(["ip", "rule"])
+            out += "\n=== routes ===\n" + sh(["ip", "-4", "route", "show", "table", "all"])[:3000]
+            out += "\n=== pare-feu (extrait) ===\n" + "\n".join(l for l in sh(["iptables", "-S"], timeout=20).splitlines()
+                                                                if "192.168" in l or "DROP" in l or "-P " in l)[:4000]
+            out += "\n=== ping box ===\n" + sh(["ping", "-c", "3", "-W", "2", "192.168.0.1"], timeout=15)
+            return out
         if a == "journal_wifi":
             # coupures vues par NetworkManager et wpa_supplicant (qui coupe, avec quel code), bornes visibles, lien
             out = sh(["journalctl", "-u", "NetworkManager", "-u", "wpa_supplicant", "--since",

@@ -1866,13 +1866,15 @@ MPV_ERR = ["", 0.0]                   # dernière erreur réseau de mpv (texte, 
 LIVE_REWIND = collections.deque(maxlen=50)
 # Wi-Fi du Raspberry vu par le gardien du relais (09/12 : coupé, la télécommande du téléphone ne passait plus et
 # l'image restait figée sans un mot). {"down": bool, "since": s, "etape": n}
-NET = {"down": False, "since": 0, "etape": 0}
+NET = {"down": False, "since": 0, "etape": 0, "cause": "wifi"}
 NET_STEPS = {0: "attente", 1: "Wi-Fi reconnecté", 2: "puce Wi-Fi relancée", 3: "redémarrage du Raspberry"}
 
 
 def net_text():
     if not NET["down"]:
         return ""
+    if NET.get("cause") == "lan":
+        return "Réseau de la maison bloqué par le VPN depuis %d s · la télécommande du téléphone ne peut plus joindre le Raspberry · réouverture automatique" % NET["since"]
     return "Wi-Fi du Raspberry coupé depuis %d s · la télécommande du téléphone ne peut plus le joindre · reconnexion automatique (%s)" % (
         NET["since"], NET_STEPS.get(NET["etape"], ""))
 
@@ -2666,7 +2668,7 @@ class Player(QObject):
             try:
                 r = json.loads(urllib.request.urlopen(RELAY + "/reseau", timeout=2).read())
                 down = not r.get("box", True) and (r.get("coupe_depuis") or 0) >= 5
-                NET.update(down=down, since=r.get("coupe_depuis") or 0, etape=r.get("etape") or 0)
+                NET.update(down=down, since=r.get("coupe_depuis") or 0, etape=r.get("etape") or 0, cause=r.get("cause") or "wifi")
             except Exception:
                 continue
             if down and not was:
