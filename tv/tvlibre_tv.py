@@ -2842,6 +2842,14 @@ class Player(QObject):
             return
         if getattr(self, "_acct_wait", False):
             return
+        if getattr(self, "_manual_stream", False):
+            # flux choisi à la main : on le garde (rechargé), la panne reste affichée
+            PROBE.event("direct bloqué (flux choisi à la main, gardé)", raison=why)
+            print("direct bloqué (%s) : flux choisi à la main, rechargé" % why, flush=True)
+            self._t_load = time.time()
+            if self.mpv and self._cur_url:
+                self.mpv.play(self._cur_url)
+            return
         PROBE.event("direct bloqué", raison=why, flux=it.get("_tried", 1), sur=len(st))
         print("direct bloqué (%s) : flux suivant" % why, flush=True)
         self._recon = []
@@ -2920,6 +2928,10 @@ class Player(QObject):
             self.mpv.command("set", "demuxer-lavf-analyzeduration", "1" if hls else "0")
             for k, v in (self.LIVE_CACHE if live else self.VOD_CACHE).items():
                 self.mpv.command("set", k, v)
+            # Cadence (09/12) : un film à 23,976 i/s sur l'écran à 50 Hz ne peut pas être « recalé » à l'écran
+            # (écart de 4 %) : 2 images jetées par seconde, saccades. Films et séries calés sur le son ; le direct
+            # (25/50 i/s) reste calé sur l'écran.
+            self.mpv.command("set", "video-sync", "display-resample" if live else "audio")
 
     def _next_stream(self):
         """Flux en panne : le suivant de la même chaîne (Xtream d'abord, repli ensuite)"""
@@ -3113,7 +3125,15 @@ class Player(QObject):
     @Property("QVariantList", notify=tracksChanged)
     def tracks(self):
         out = []
-        for t in getattr(self, "_tracks", []) or []:
+        tl = getattr(self, "_tracks", []) or []
+        vids = [t for t in tl if t.get("type") == "video" and not t.get("albumart")]
+        if len(vids) > 1:                  # (plusieurs images dans le fichier : versions, qualités)
+            for t in vids:
+                q = "%sx%s" % (t.get("demux-w") or "?", t.get("demux-h") or "?")
+                extra = " · ".join(x for x in (t.get("title") or "", (t.get("codec") or "").upper(), q) if x)
+                out.append({"type": "video", "id": t.get("id"), "label": "Vidéo %s (%s)" % (t.get("id"), extra),
+                            "selected": bool(t.get("selected"))})
+        for t in tl:
             if t.get("type") not in ("audio", "sub"):
                 continue
             lang = (t.get("lang") or "").lower()
@@ -3130,7 +3150,58 @@ class Player(QObject):
     def selectTrack(self, kind, tid):
         """kind « audio » ou « sub » ; tid 0 = sous-titres désactivés"""
         if self.mpv:
-            self.mpv.send(["set_property", "aid" if kind == "audio" else "sid", tid if tid > 0 else "no"])
+            prop = {"audio": "aid", "video": "vid"}.get(kind, "sid")
+            self.mpv.send(["set_property", prop, tid if tid > 0 else "no"])
+
+    # Flux d'une chaîne en direct (▼ Pistes, 09/12) : choix à la main, ou mode automatique (changement de flux en cas
+    # de panne). Choisi à la main, le flux est gardé même en panne (état affiché), jusqu'au retour en automatique.
+    @Property("QVariantList", notify=changed)
+    def streamChoices(self):
+        it = self._item or {}
+        if it.get("kind") != "live":
+            return []
+        cur = max(1, it.get("_tried", 1)) - 1
+        out = []
+        for i, st in enumerate(it.get("streams") or []):
+            raw = st.get("name") or ""
+            src = "Xtream" if st.get("xtream") else "Netplus"
+            q = next((w for w in reversed(raw.replace("|", " ").split()) if lineup.fold(w).strip("+") in lineup.QUALITY), "")
+            try:
+                c = dict(st, name=raw)
+                reg = " · Réunion" if lineup.is_reunion(c) else (" · Caraïbes" if lineup.is_caribbean(c) else "")
+            except Exception:
+                reg = ""
+            out.append({"type": "stream", "id": i, "label": "%d. %s%s%s" % (i + 1, src, (" " + q.upper()) if q else "", reg),
+                        "selected": i == cur})
+        return out
+
+    @Property(bool, notify=changed)
+    def autoStream(self):
+        return not getattr(self, "_manual_stream", False)
+
+    @Slot(bool)
+    def setAutoStream(self, on):
+        self._manual_stream = not on
+        print("direct : choix du flux %s" % ("automatique" if on else "à la main"), flush=True)
+        self.changed.emit()
+
+    @Slot(int)
+    def selectStream(self, i):
+        it = self._item or {}
+        st = it.get("streams") or []
+        if it.get("kind") != "live" or not (0 <= i < len(st)) or not self.mpv:
+            return
+        self._manual_stream = True
+        it["_tried"] = i + 1
+        it["id"], it["url"] = st[i]["id"], st[i]["url"]
+        print("direct : flux %d/%d choisi à la main (%s)" % (i + 1, len(st), st[i].get("name", "")), flush=True)
+        PROBE.event("flux choisi", flux=i + 1, sur=len(st))
+        self._align_prepare(it)
+        self._lavf(it)
+        self._t_load, self._cycles, self._recon = time.time(), 0, []
+        self._cur_url = it["url"] or self.xt.live_url(it["id"])
+        self.mpv.play(self._cur_url)
+        self.changed.emit()
 
     @Slot()
     def togglePause(self):

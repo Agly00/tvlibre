@@ -360,6 +360,8 @@ Window {
     Connections { target: remote; function onBrowseRequest(n) { browseTo(n) } }
 
     function liveKey(k) {
+        if (tracksOpen) { trackKey(k); return }
+        if (k === "hold" && !browsing) { trackIndex = 0; tracksOpen = true; return }   // appui long : flux, son, sous-titres
         if (k === "up" || k === "down") {
             browseMove(k === "down" ? 1 : -1)     // première chaîne en haut : ▼ = suivante
         } else if (k === "chup" || k === "chdown") {
@@ -389,22 +391,39 @@ Window {
     // Pistes son / sous-titres (▼ pendant un film ou un épisode), comme le lecteur du téléphone
     property bool tracksOpen: false
     property int trackIndex: 0
+    // (09/12) + Flux de la chaîne en direct, avec mode automatique activable ; + Vidéo quand le fichier en a plusieurs
     function trackItems() {
-        var t = player.tracks, a = [], subs = [], anySub = false
+        var t = player.tracks, v = [], a = [], subs = [], anySub = false, head = []
         for (var i = 0; i < t.length; i++) {
-            if (t[i].type === "audio") a.push(t[i]); else { subs.push(t[i]); if (t[i].selected) anySub = true }
+            if (t[i].type === "video") v.push(t[i])
+            else if (t[i].type === "audio") a.push(t[i])
+            else { subs.push(t[i]); if (t[i].selected) anySub = true }
         }
-        return a.concat([{ type: "sub", id: 0, label: "Sous-titres désactivés", selected: !anySub }]).concat(subs)
+        if (mode === "live") {
+            head = [{ type: "auto", id: 0, label: "Automatique (selon les pannes)", selected: player.autoStream }]
+                .concat(player.streamChoices)
+        } else if (v.length > 1) {
+            head = [{ type: "video", id: -1, label: "Automatique", selected: false }].concat(v)
+        }
+        return head.concat(a).concat([{ type: "sub", id: 0, label: "Sous-titres désactivés", selected: !anySub }]).concat(subs)
+    }
+    function sect(t) { return t === "auto" || t === "stream" ? "Flux" : t === "video" ? "Image" : t === "audio" ? "Langue" : "Sous-titres" }
+    function trackKey(k) {
+        var items = trackItems()
+        if (k === "up") trackIndex = Math.max(0, trackIndex - 1)
+        else if (k === "down") trackIndex = Math.min(items.length - 1, trackIndex + 1)
+        else if (k === "ok") {
+            var it = items[trackIndex]
+            if (!it) return
+            if (it.type === "auto") player.setAutoStream(!player.autoStream)
+            else if (it.type === "stream") player.selectStream(it.id)
+            else if (it.type === "video" && it.id < 0) player.selectTrack("video", 1)
+            else player.selectTrack(it.type, it.id)
+        }
+        else if (k === "back" || k === "left" || k === "right" || k === "hold") tracksOpen = false
     }
     function vodKey(k) {
-        if (tracksOpen) {
-            var items = trackItems()
-            if (k === "up") trackIndex = Math.max(0, trackIndex - 1)
-            else if (k === "down") trackIndex = Math.min(items.length - 1, trackIndex + 1)
-            else if (k === "ok") { var it = items[trackIndex]; if (it) player.selectTrack(it.type, it.id) }
-            else if (k === "back" || k === "left" || k === "right") tracksOpen = false
-            return
-        }
+        if (tracksOpen) { trackKey(k); return }
         if (k === "left" || k === "right") { scrubKey(k === "right" ? 1 : -1); return }
         if (scrubbing && (k === "ok" || k === "play")) { commitScrub(); return }
         if (scrubbing && k === "back") { scrubbing = false; scrubTimer.stop(); player.scrubHold(false); showBanner(); return }
@@ -1106,12 +1125,13 @@ Window {
 
         // ------------------------------------------------ pistes son / sous-titres (film, épisode)
         Rectangle {
-            visible: tracksOpen && mode === "vod"
+            visible: tracksOpen && (mode === "vod" || mode === "live")
+            z: 60
             anchors.right: parent.right; anchors.top: parent.top; anchors.bottom: parent.bottom; anchors.margins: 40
             width: 620; radius: 22; color: "#0e0e11"
             Column {
                 anchors.fill: parent; anchors.margins: 30; spacing: 8
-                Text { text: "Son et sous-titres"; color: fg; font.pixelSize: 34; font.weight: Font.Bold }
+                Text { text: mode === "live" ? "Flux, son et sous-titres" : "Image, son et sous-titres"; color: fg; font.pixelSize: 34; font.weight: Font.Bold }
                 Text { text: "▲▼ choisir · OK appliquer · Retour fermer"; color: dim; font.pixelSize: 20 }
                 Item { width: 1; height: 10 }
                 Repeater {
@@ -1119,8 +1139,8 @@ Window {
                     delegate: Column {
                         width: 560
                         Text {
-                            visible: index === 0 || (modelData.type !== trackItems()[index - 1].type)
-                            text: modelData.type === "audio" ? "Langue" : "Sous-titres"; color: accent; font.pixelSize: 22
+                            visible: index === 0 || (sect(modelData.type) !== sect(trackItems()[index - 1].type))
+                            text: sect(modelData.type); color: accent; font.pixelSize: 22
                             topPadding: 10; bottomPadding: 4
                         }
                         Rectangle {
