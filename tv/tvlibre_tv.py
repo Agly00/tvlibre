@@ -1891,11 +1891,26 @@ class StreamMemory:
             return "xt:%s" % s["id"]
         return "np:" + hashlib.sha1((s.get("url") or "").encode()).hexdigest()[:12]
 
+    BAD_S = 6 * 3600          # flux en panne (vidéo de remplacement) : essayé en dernier pendant 6 h
+
     def order(self, gid, streams):
         k = self.d.get(gid)
-        if not k:
-            return streams
-        return sorted(streams, key=lambda s: 0 if self.key(s) == k else 1)
+        bad = getattr(self, "bad", {})
+        now = time.time()
+        return sorted(streams, key=lambda s: 0 if self.key(s) == k else (2 if now - bad.get(self.key(s), 0) < self.BAD_S else 1))
+
+    def mark_bad(self, gid, s):
+        k = self.key(s)
+        with self.lock:
+            self.__dict__.setdefault("bad", {})[k] = time.time()
+            if self.d.get(gid) == k:
+                del self.d[gid]
+                try:
+                    tmp = self.PATH + ".tmp"
+                    json.dump(self.d, open(tmp, "w"))
+                    os.replace(tmp, self.PATH)
+                except OSError:
+                    pass
 
     def mark(self, gid, s):
         k = self.key(s)
@@ -2459,7 +2474,7 @@ class Player(QObject):
                 pass
             st = it.get("streams") or []
             k = max(1, it.get("_tried", 1))
-            if started and idle < 2 and st and k <= len(st):
+            if started and idle < 2 and st and k <= len(st) and getattr(self, "_filler_url", None) != self._cur_url:
                 FLUX_OK.mark(it.get("gid") or it.get("name", ""), st[k - 1])
             if NET["down"]:
                 # Wi-Fi coupé : changer de flux ne sert à rien, on attend son retour (la chaîne repart seule)
@@ -2472,6 +2487,8 @@ class Player(QObject):
             self._rewind_check(it, m, now)
             if started:
                 self._audio_check(it, m, now)
+                if self._filler_check(it, m, now):
+                    continue
             err, et = MPV_ERR
             fatal = bool(err) and et >= self._t_load and self.FATAL.search(err) and (
                 (not started and now - self._t_load > 1.5) or (started and idle > 1.5))
@@ -2517,6 +2534,34 @@ class Player(QObject):
             PROBE.event("son coupé à la sortie", piste=aid, remede="rechargement")
             self._t_load = now
             self.mpv.play(self._cur_url)
+
+    # Vidéo de remplacement du fournisseur (09/12 BFM TV) : quand le flux d'une chaîne ne marche pas, le serveur
+    # Xtream renvoie à sa place un petit fichier MP4 de 29 s (image et son), rejoué en boucle à chaque reconnexion.
+    # Signature sûre : un direct n'a jamais de durée ni de conteneur MP4. → flux suivant tout de suite.
+    def _filler_check(self, it, m, now):
+        if getattr(self, "_filler_seen", None) == self._t_load:
+            return False
+        try:
+            dur = m.get("duration")
+            fmt = str(m.get("file-format") or "")
+        except Exception:
+            return False
+        if dur is None and not fmt:
+            return False
+        self._filler_seen = self._t_load
+        # (un TS ou un HLS en direct n'est jamais pris pour une vidéo de remplacement, même avec une durée estimée)
+        live_fmt = "mpegts" in fmt or "hls" in fmt or "applehttp" in fmt
+        if ("mp4" in fmt or "mov" in fmt) or (not live_fmt and isinstance(dur, (int, float)) and 0 < dur < 120):
+            print("direct : vidéo de remplacement du fournisseur (%s, %.0f s) : flux suivant" % (fmt or "?", dur or 0), flush=True)
+            PROBE.event("vidéo de remplacement", format=fmt, duree_s=round(dur or 0, 1))
+            self._filler_url = self._cur_url
+            st = it.get("streams") or []
+            k = max(1, it.get("_tried", 1))
+            if st and k <= len(st):
+                FLUX_OK.mark_bad(it.get("gid") or it.get("name", ""), st[k - 1])
+            self.liveStuck.emit("vidéo de remplacement du fournisseur (flux en panne)")
+            return True
+        return False
 
     def _rewind_check(self, it, m, now):
         seen = getattr(self, "_rw_seen", 0.0)
@@ -2819,6 +2864,8 @@ class Player(QObject):
             return
         if why.startswith("erreur"):
             PROBE.event("erreur", detail="fin de lecture : %s" % why)
+        if it.get("kind") == "live" and self.mpv and self._cur_url and getattr(self, "_filler_url", None) == self._cur_url:
+            return                                     # (vidéo de remplacement : le changement de flux est déjà demandé)
         if it.get("kind") == "live" and self.mpv and self._cur_url:
             now = time.time()
             self._recon = [t for t in self._recon if now - t < 60]
