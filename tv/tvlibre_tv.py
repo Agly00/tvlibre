@@ -388,7 +388,8 @@ class Catalog(QObject):
             lst = []
             for c in chans:
                 num += 1
-                st = [{"id": x.get("id", ""), "url": x.get("url", ""), "archive_days": x.get("archive_days", 0)}
+                st = [{"id": x.get("id", ""), "url": x.get("url", ""), "archive_days": x.get("archive_days", 0),
+                       "name": x.get("name", ""), "xtream": bool(x.get("xtream") or (x.get("id") and not x.get("url")))}
                       for x in c["streams"] if x.get("id") or x.get("url")]
                 if not st:
                     continue
@@ -1729,6 +1730,7 @@ def stall_watch(app):
     app._stall_timer = t
     main_id = threading.main_thread().ident
 
+    import shutil
     native_t = [0.0]
 
     def native_stack():
@@ -2487,7 +2489,7 @@ class Player(QObject):
             self._rewind_check(it, m, now)
             if started:
                 self._audio_check(it, m, now)
-                if self._filler_check(it, m, now):
+                if self._filler_check(it, m, now) or self._lang_check(it, m, now):
                     continue
             err, et = MPV_ERR
             fatal = bool(err) and et >= self._t_load and self.FATAL.search(err) and (
@@ -2562,6 +2564,35 @@ class Player(QObject):
             self.liveStuck.emit("vidéo de remplacement du fournisseur (flux en panne)")
             return True
         return False
+
+    # Son dans une autre langue (09/12 Arte : un flux en allemand, son métallique) : le lecteur choisit déjà le
+    # français quand le flux en a un ; si la piste jouée est d'une autre langue déclarée, ce flux n'a pas le
+    # français. En automatique : flux suivant, et ce flux passe en dernier pour 6 h. (langue non déclarée : gardé)
+    FOREIGN = {"de", "deu", "ger", "en", "eng", "it", "ita", "es", "spa", "pt", "por", "nl", "nld", "dut", "ar", "ara",
+               "tr", "tur", "pl", "pol", "ru", "rus"}
+
+    def _lang_check(self, it, m, now):
+        if getattr(self, "_lang_seen", None) == self._t_load or now - self._t_load < 3:
+            return False
+        try:
+            lang = str(m.get("current-tracks/audio/lang") or "").lower()
+        except Exception:
+            return False
+        self._lang_seen = self._t_load
+        if lang not in self.FOREIGN:
+            return False
+        st = it.get("streams") or []
+        k = max(1, it.get("_tried", 1))
+        print("direct : son en langue étrangère (%s) sur le flux %d/%d%s" % (
+            lang, k, len(st), "" if getattr(self, "_manual_stream", False) else " : flux suivant"), flush=True)
+        PROBE.event("son en langue étrangère", langue=lang, flux=k)
+        if st and k <= len(st):
+            FLUX_OK.mark_bad(it.get("gid") or it.get("name", ""), st[k - 1])
+        if getattr(self, "_manual_stream", False) or len(st) < 2:
+            return False
+        self._filler_url = self._cur_url                 # (pas noté « flux qui marche »)
+        self.liveStuck.emit("son en langue étrangère (%s)" % lang)
+        return True
 
     def _rewind_check(self, it, m, now):
         seen = getattr(self, "_rw_seen", 0.0)
@@ -3164,14 +3195,16 @@ class Player(QObject):
         out = []
         for i, st in enumerate(it.get("streams") or []):
             raw = st.get("name") or ""
-            src = "Xtream" if st.get("xtream") else "Netplus"
+            src = "Xtream" if (st.get("xtream") or (st.get("id") and not st.get("url"))) else "Netplus"
+            pays = raw.split("|")[0].strip().upper() if "|" in raw else ""
             q = next((w for w in reversed(raw.replace("|", " ").split()) if lineup.fold(w).strip("+") in lineup.QUALITY), "")
             try:
                 c = dict(st, name=raw)
                 reg = " · Réunion" if lineup.is_reunion(c) else (" · Caraïbes" if lineup.is_caribbean(c) else "")
             except Exception:
                 reg = ""
-            out.append({"type": "stream", "id": i, "label": "%d. %s%s%s" % (i + 1, src, (" " + q.upper()) if q else "", reg),
+            out.append({"type": "stream", "id": i, "label": "%d. %s%s%s%s" % (i + 1, src, (" " + q.upper()) if q else "", reg,
+                                                                    (" · " + pays) if pays and pays not in ("FR", "FRANCE") else ""),
                         "selected": i == cur})
         return out
 

@@ -395,6 +395,7 @@ Window {
     function trackItems() {
         var t = player.tracks, v = [], a = [], subs = [], anySub = false, head = []
         for (var i = 0; i < t.length; i++) {
+            if (!t[i]) continue
             if (t[i].type === "video") v.push(t[i])
             else if (t[i].type === "audio") a.push(t[i])
             else { subs.push(t[i]); if (t[i].selected) anySub = true }
