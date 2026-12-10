@@ -61,7 +61,9 @@ def key(raw):
     tokens = [t for t in re.split(r"[^0-9a-z+ʜᴅ]+", fold(clean(strip_reunion(unicodedata.normalize("NFKC", raw))))) if t]
     if len(tokens) > 1 and tokens[0] in CODES:
         tokens.pop(0)
-    while len(tokens) > 1 and (tokens[-1] in QUALITY or tokens[-1] in CODES):
+    # « F » en fin de nom = version française chez Netplus (« arte F HD », « euronews F HD ») : retiré pour rejoindre
+    # la chaîne ; « D » (version allemande) est gardé, la chaîne reste donc à part (10/12)
+    while len(tokens) > 1 and (tokens[-1] in QUALITY or tokens[-1] in CODES or tokens[-1] == "f"):
         tokens.pop()
     return "".join(tokens).replace("+", "plus")
 
