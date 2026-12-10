@@ -3698,7 +3698,8 @@ def serve_remote(remote, player, port=8091):
                 # noms de la liste Netplus (sans adresse), pour vérifier ce qui est rattaché ou non (10/12)
                 qq = lineup.fold(q.get("q", ""))
                 rows = [{"nom": c["name"], "groupe": c.get("group", ""), "pays": c.get("country", "")}
-                        for c in catalog._raw if not c.get("xtream") and qq in lineup.fold(c["name"])]
+                        for c in (getattr(getattr(remote, "catalog", None), "_raw", None) or [])
+                        if not c.get("xtream") and qq in lineup.fold(c["name"])]
                 return self.reply(200, rows[:200])
             if u.path == "/grille":
                 # grille affichée sur la télé (noms et nombre de flux, sans adresse ni identifiant), pour le tri
