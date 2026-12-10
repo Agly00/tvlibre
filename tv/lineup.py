@@ -189,7 +189,12 @@ def build(channels, excluded=(), moved=None, merged=None, car_ok=None):
         # Plus de priorité à Netplus (07/12 : « cela n'apporte rien ») : Xtream d'abord, Netplus en secours ; l'app
         # met ensuite en tête le flux qui a marché la dernière fois pour cette chaîne
         # (versions d'outre-mer, Caraïbes puis Réunion, en tout dernier secours)
-        ch["streams"].sort(key=lambda s: (2 if is_reunion(s) else 1 if is_caribbean(s) else 0, 0 if s.get("xtream") else 1))
+        # (10/12 : Arte démarrait sur une version allemande, rangée au même niveau que la française : les flux
+        #  français passent maintenant devant ceux d'autres pays, Suisse, Belgique, Allemagne…)
+        def french(s):
+            return s.get("country") == "fr" or bool(re.match(r"^\W*(FR|FRA)\W", s.get("name", ""), re.I))
+        ch["streams"].sort(key=lambda s: (2 if is_reunion(s) else 1 if is_caribbean(s) else 0,
+                                          0 if french(s) else 1, 0 if s.get("xtream") else 1))
         return ch
 
     out = []

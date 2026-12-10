@@ -389,7 +389,8 @@ class Catalog(QObject):
             for c in chans:
                 num += 1
                 st = [{"id": x.get("id", ""), "url": x.get("url", ""), "archive_days": x.get("archive_days", 0),
-                       "name": x.get("name", ""), "xtream": bool(x.get("xtream") or (x.get("id") and not x.get("url")))}
+                       "name": x.get("name", ""), "xtream": bool(x.get("xtream") or (x.get("id") and not x.get("url"))),
+                       "country": x.get("country", "")}
                       for x in c["streams"] if x.get("id") or x.get("url")]
                 if not st:
                     continue
@@ -1895,11 +1896,24 @@ class StreamMemory:
 
     BAD_S = 6 * 3600          # flux en panne (vidéo de remplacement) : essayé en dernier pendant 6 h
 
+    @staticmethod
+    def french(s):
+        return s.get("country") == "fr" or bool(re.match(r"^\W*(FR|FRA)\W", s.get("name", ""), re.I))
+
     def order(self, gid, streams):
         k = self.d.get(gid)
         bad = getattr(self, "bad", {})
         now = time.time()
-        return sorted(streams, key=lambda s: 0 if self.key(s) == k else (2 if now - bad.get(self.key(s), 0) < self.BAD_S else 1))
+        # (10/12 : un flux d'un autre pays, Arte en allemand, retenu comme « celui qui marche » repassait en tête ;
+        #  la mémoire ne le remet plus devant les flux français)
+        anyfr = any(self.french(s) for s in streams)
+        def rank(s):
+            if now - bad.get(self.key(s), 0) < self.BAD_S:
+                return 3
+            if self.key(s) == k and (self.french(s) or not anyfr):
+                return 0
+            return 1 if (self.french(s) or not anyfr) else 2
+        return sorted(streams, key=rank)
 
     def mark_bad(self, gid, s):
         k = self.key(s)
@@ -2133,6 +2147,11 @@ class Player(QObject):
             if w and 60 < w.get("pos", 0) < w.get("dur", 1) * 0.95:
                 start = w["pos"] - 5
         url = self._url(it)
+        if it["kind"] == "live":
+            st = it.get("streams") or []
+            k = max(1, it.get("_tried", 1))
+            print("direct : %s, flux %d/%d (%s)" % (it.get("name", ""), k, len(st),
+                  (st[k - 1].get("name", "") if st and k <= len(st) else "")), flush=True)
         if it["kind"] in ("movie", "episode", "replay"):
             print("lecture : %s « %s » (%s)%s" % (it["kind"], it.get("name", ""), it.get("id", ""),
                   " reprise à %d:%02d" % (start // 60, start % 60) if start else " depuis le début"), flush=True)

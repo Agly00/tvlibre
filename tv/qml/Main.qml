@@ -1140,8 +1140,9 @@ Window {
                     delegate: Column {
                         width: 560
                         Text {
-                            visible: index === 0 || (sect(modelData.type) !== sect(trackItems()[index - 1].type))
-                            text: sect(modelData.type); color: accent; font.pixelSize: 22
+                            property var prevIt: index > 0 ? trackItems()[index - 1] : null
+                            visible: !!modelData && (index === 0 || !prevIt || sect(modelData.type) !== sect(prevIt.type))
+                            text: modelData ? sect(modelData.type) : ""; color: accent; font.pixelSize: 22
                             topPadding: 10; bottomPadding: 4
                         }
                         Rectangle {
@@ -1149,7 +1150,7 @@ Window {
                             color: index === trackIndex ? "white" : "transparent"
                             Text {
                                 x: 18; anchors.verticalCenter: parent.verticalCenter; width: parent.width - 36; elide: Text.ElideRight
-                                text: (modelData.selected ? "✓  " : "     ") + modelData.label
+                                text: modelData ? (modelData.selected ? "✓  " : "     ") + modelData.label : ""
                                 color: index === trackIndex ? "#111" : fg; font.pixelSize: 25
                             }
                         }
