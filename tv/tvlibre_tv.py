@@ -1895,7 +1895,11 @@ class StreamMemory:
             self.bad = {}
 
     def is_bad(self, s):
-        return time.time() - self.bad.get(self.key(s), 0) < self.BAD_S
+        v = self.bad.get(self.key(s), 0)
+        return v < 0 or time.time() - v < self.BAD_S        # (valeur négative : écarté pour toujours)
+
+    def banned(self, s):
+        return self.bad.get(self.key(s), 0) < 0
     @staticmethod
     def key(s):
         if s.get("id"):
@@ -1922,22 +1926,27 @@ class StreamMemory:
         now = time.time()
         # (10/12 : un flux d'un autre pays, Arte en allemand, retenu comme « celui qui marche » repassait en tête ;
         #  la mémoire ne le remet plus devant les flux français)
+        # flux écartés pour toujours (mauvais son) : retirés de la liste, sauf s'il ne reste rien d'autre
+        kept = [s for s in streams if not self.banned(s)]
+        streams = kept or streams
         anyfr = any(self.french(s) for s in streams)
         def rank(s):
-            if now - bad.get(self.key(s), 0) < self.BAD_S:
+            if self.is_bad(s):
                 return 3
             if self.key(s) == k and (self.french(s) or not anyfr):
                 return 0
             return 1 if (self.french(s) or not anyfr) else 2
         return sorted(streams, key=rank)
 
-    def mark_bad(self, gid, s):
+    def mark_bad(self, gid, s, forever=False):
+        """forever : mauvais son (trop compressé, autre langue) : flux retiré de la chaîne pour toujours (10/12 :
+        « les éliminer définitivement ») ; sinon (vidéo de remplacement, panne) : en dernier pendant 6 h"""
         k = self.key(s)
         with self.lock:
-            self.bad[k] = time.time()
+            self.bad[k] = -1 if forever else (time.time() if self.bad.get(k, 0) >= 0 else -1)
             try:
                 tmp = self.BAD_PATH + ".tmp"
-                json.dump({x: t for x, t in self.bad.items() if time.time() - t < self.BAD_S}, open(tmp, "w"))
+                json.dump({x: t for x, t in self.bad.items() if t < 0 or time.time() - t < self.BAD_S}, open(tmp, "w"))
                 os.replace(tmp, self.BAD_PATH)
             except OSError:
                 pass
@@ -2633,7 +2642,7 @@ class Player(QObject):
             lang, k, len(st), "" if getattr(self, "_manual_stream", False) else " : flux suivant"), flush=True)
         PROBE.event("son en langue étrangère", langue=lang, flux=k)
         if st and k <= len(st):
-            FLUX_OK.mark_bad(it.get("gid") or it.get("name", ""), st[k - 1])
+            FLUX_OK.mark_bad(it.get("gid") or it.get("name", ""), st[k - 1], forever=True)
         if getattr(self, "_manual_stream", False) or len(st) < 2:
             return False
         self._filler_url = self._cur_url                 # (pas noté « flux qui marche »)
@@ -2669,7 +2678,7 @@ class Player(QObject):
               "" if manual or len(st) < 2 else " : flux suivant"), flush=True)
         PROBE.event("son trop compressé", kbps=round(avg), flux=k)
         if st and k <= len(st):
-            FLUX_OK.mark_bad(it.get("gid") or it.get("name", ""), st[k - 1])
+            FLUX_OK.mark_bad(it.get("gid") or it.get("name", ""), st[k - 1], forever=True)
         if manual or len(st) < 2:
             return False
         self._filler_url = self._cur_url

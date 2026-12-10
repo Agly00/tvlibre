@@ -156,8 +156,12 @@ def build(channels, excluded=(), moved=None, merged=None, car_ok=None):
         if re.search(r"^\W*(no event|event\s*\d)", unicodedata.normalize("NFKC", c["name"]), re.I):
             continue
         k, cc = key(c["name"]), c.get("country", "other")
+        # Versions Réunion et Caraïbes écartées des chaînes standard (10/12 : « cela n'apporte rien », décalées ou
+        # avec une autre programmation) ; les chaînes propres aux Caraïbes (Guadeloupe 1ère…) restent, à part
+        if is_reunion(c) or REU.match(unicodedata.normalize("NFKC", c["name"])) or (is_caribbean(c) and k in STANDARD_KEYS):
+            continue
         placed = False
-        for b in ([] if is_caribbean(c) and k not in car_ok else blocks):
+        for b in ([] if is_caribbean(c) else blocks):
             if cc not in b["countries"]:
                 continue
             for i, e in enumerate(b["channels"]):
