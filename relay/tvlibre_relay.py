@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import http.client, urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.24.43"
+VERSION = "1.24.44"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -4032,7 +4032,7 @@ class DiagMailbox:
             if d.get("interrompu"):
                 lines.append("interrompu : " + d["interrompu"])
             return "\n".join(lines)
-        if a == "netplus":
+        if a == "netplus_noms":
             try:
                 d = json.loads(urllib.request.urlopen("http://127.0.0.1:8091/netplus?q=" + urllib.parse.quote(arg or ""), timeout=10).read())
             except Exception as e:
