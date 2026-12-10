@@ -2513,7 +2513,7 @@ class Player(QObject):
             self._rewind_check(it, m, now)
             if started:
                 self._audio_check(it, m, now)
-                if self._filler_check(it, m, now) or self._lang_check(it, m, now):
+                if self._filler_check(it, m, now) or self._lang_check(it, m, now) or self._abr_check(it, m, now):
                     continue
             err, et = MPV_ERR
             fatal = bool(err) and et >= self._t_load and self.FATAL.search(err) and (
@@ -2616,6 +2616,42 @@ class Player(QObject):
             return False
         self._filler_url = self._cur_url                 # (pas noté « flux qui marche »)
         self.liveStuck.emit("son en langue étrangère (%s)" % lang)
+        return True
+
+    # Son trop compressé à la source (10/12 Arte, flux « |FR| ARTE UHD » : 16 kbit/s, voix métallique, en allemand,
+    # langue non déclarée) : moyenne du débit son sur les 12 premières secondes ; sous 48 kbit/s en automatique,
+    # flux suivant et ce flux en dernier pour 6 h (un son normal fait 96 à 256 kbit/s)
+    ABR_MIN = 48
+
+    def _abr_check(self, it, m, now):
+        if getattr(self, "_abr_load", None) != self._t_load:
+            self._abr_load, self._abr = self._t_load, []
+        if self._abr is None or now - self._t_load < 3:
+            return False
+        try:
+            kb = m.get("audio-bitrate")
+        except Exception:
+            kb = None
+        if kb:
+            self._abr.append(kb / 1000)
+        if now - self._t_load < 12 or len(self._abr) < 4:
+            return False
+        avg = sum(self._abr) / len(self._abr)
+        self._abr = None                                 # (une seule fois par chargement)
+        if avg >= self.ABR_MIN:
+            return False
+        st = it.get("streams") or []
+        k = max(1, it.get("_tried", 1))
+        manual = getattr(self, "_manual_stream", False)
+        print("direct : son à %.0f kbit/s sur le flux %d/%d (%s)%s" % (avg, k, len(st), st[k - 1].get("name", "") if st and k <= len(st) else "",
+              "" if manual or len(st) < 2 else " : flux suivant"), flush=True)
+        PROBE.event("son trop compressé", kbps=round(avg), flux=k)
+        if st and k <= len(st):
+            FLUX_OK.mark_bad(it.get("gid") or it.get("name", ""), st[k - 1])
+        if manual or len(st) < 2:
+            return False
+        self._filler_url = self._cur_url
+        self.liveStuck.emit("son trop compressé (%.0f kbit/s)" % avg)
         return True
 
     def _rewind_check(self, it, m, now):
@@ -3658,6 +3694,12 @@ def serve_remote(remote, player, port=8091):
                 except Exception:
                     return self.reply(200, {"bilan": "pas encore de test" + (" (en cours)" if getattr(
                         getattr(remote, "catalog", None), "_sync_running", False) else "")})
+            if u.path == "/netplus":
+                # noms de la liste Netplus (sans adresse), pour vérifier ce qui est rattaché ou non (10/12)
+                qq = lineup.fold(q.get("q", ""))
+                rows = [{"nom": c["name"], "groupe": c.get("group", ""), "pays": c.get("country", "")}
+                        for c in catalog._raw if not c.get("xtream") and qq in lineup.fold(c["name"])]
+                return self.reply(200, rows[:200])
             if u.path == "/grille":
                 # grille affichée sur la télé (noms et nombre de flux, sans adresse ni identifiant), pour le tri
                 cat = getattr(remote, "catalog", None)
