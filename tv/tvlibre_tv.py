@@ -1881,13 +1881,21 @@ class StreamMemory:
     premier qui donne une image."""
     PATH = os.path.join(DATA, "flux-ok.json")
 
+    BAD_PATH = os.path.join(DATA, "flux-ecartes.json")
+
     def __init__(self):
         self.lock = threading.Lock()
         try:
             self.d = json.load(open(self.PATH))
         except Exception:
             self.d = {}
+        try:
+            self.bad = json.load(open(self.BAD_PATH))     # (gardés après une relance de l'app, 10/12)
+        except Exception:
+            self.bad = {}
 
+    def is_bad(self, s):
+        return time.time() - self.bad.get(self.key(s), 0) < self.BAD_S
     @staticmethod
     def key(s):
         if s.get("id"):
@@ -1898,11 +1906,19 @@ class StreamMemory:
 
     @staticmethod
     def french(s):
-        return s.get("country") == "fr" or bool(re.match(r"^\W*(FR|FRA)\W", s.get("name", ""), re.I))
+        """Flux français de métropole (10/12 : France 2 démarrait sur la version Réunion retenue par la mémoire)"""
+        n = s.get("name", "")
+        try:
+            nn = lineup.unicodedata.normalize("NFKC", n)
+            outremer = bool(lineup.REU.match(nn)) or lineup.is_reunion({"name": n, "group": s.get("group", "")}) \
+                or lineup.is_caribbean({"name": n})
+        except Exception:
+            outremer = False
+        return not outremer and (s.get("country") == "fr" or bool(re.match(r"^\W*(FR|FRA)\W", n, re.I)))
 
     def order(self, gid, streams):
         k = self.d.get(gid)
-        bad = getattr(self, "bad", {})
+        bad = self.bad
         now = time.time()
         # (10/12 : un flux d'un autre pays, Arte en allemand, retenu comme « celui qui marche » repassait en tête ;
         #  la mémoire ne le remet plus devant les flux français)
@@ -1918,7 +1934,13 @@ class StreamMemory:
     def mark_bad(self, gid, s):
         k = self.key(s)
         with self.lock:
-            self.__dict__.setdefault("bad", {})[k] = time.time()
+            self.bad[k] = time.time()
+            try:
+                tmp = self.BAD_PATH + ".tmp"
+                json.dump({x: t for x, t in self.bad.items() if time.time() - t < self.BAD_S}, open(tmp, "w"))
+                os.replace(tmp, self.BAD_PATH)
+            except OSError:
+                pass
             if self.d.get(gid) == k:
                 del self.d[gid]
                 try:
@@ -2970,13 +2992,19 @@ class Player(QObject):
             self._recon = [t for t in self._recon if now - t < 60]
             if len(self._recon) < 3:
                 self._recon.append(now)
+                print("direct : flux coupé (%s), reconnexion %d/3" % (why[:80], len(self._recon)), flush=True)
                 PROBE.event("reconnexion", raison=why, essai=len(self._recon))
                 self._t_load = time.time()
                 self.mpv.play(self._cur_url)
                 return
             self._recon = []
+            print("direct : flux coupé 4 fois en 1 min (%s)%s" % (why[:80], " : flux gardé (choisi à la main)" if getattr(self, "_manual_stream", False) else ""), flush=True)
             self._diagnose("direct")
-            self._next_stream()
+            if getattr(self, "_manual_stream", False):
+                self._t_load = time.time()
+                self.mpv.play(self._cur_url)
+            else:
+                self._next_stream()
         elif why.startswith("erreur"):
             self._next_stream()
         elif it.get("kind") in ("movie", "episode", "replay"):
@@ -3037,9 +3065,17 @@ class Player(QObject):
         st = it.get("streams") or []
         tried = it.setdefault("_tried", 1)
         if it.get("kind") == "live" and tried < len(st):
-            it["_tried"] = tried + 1
-            it["id"], it["url"] = st[tried]["id"], st[tried]["url"]
-            PROBE.event("flux suivant", essai=tried + 1, sur=len(st))
+            # flux écartés (son trop compressé, autre langue, vidéo de remplacement) sautés tant qu'il en reste d'autres
+            # (10/12 : Arte passait du flux 1 au 3, le faux « FR » allemand à 16 kbit/s)
+            rest = list(range(tried, len(st)))
+            good = [j for j in rest if not FLUX_OK.is_bad(st[j])]
+            j = (good or rest)[0]
+            print("direct : %s, flux %d/%d → flux %d/%d (%s)%s" % (
+                it.get("name", ""), tried, len(st), j + 1, len(st), st[j].get("name", ""),
+                "" if good else " · tous les suivants sont écartés"), flush=True)
+            it["_tried"] = j + 1
+            it["id"], it["url"] = st[j]["id"], st[j]["url"]
+            PROBE.event("flux suivant", essai=j + 1, sur=len(st))
             self._align_prepare(it)
             if self.mpv:
                 self._lavf(it)                         # (Netplus ↔ Xtream : options réseau du bon type de flux)
