@@ -2160,6 +2160,10 @@ class Player(QObject):
             print("lecture : « %s » déjà demandée il y a moins de 3 s, ignorée" % it.get("name", ""), flush=True)
             return
         self._last_play = (key, time.time())
+        # (11/12 : un flux choisi à la main sur Arte laissait le mode automatique coupé pour toutes les chaînes
+        #  suivantes : TF1 restait sur un son à 9 kbit/s ; chaque nouvelle chaîne repart en automatique)
+        if it.get("kind") != "live" or (it.get("gid") or it.get("name")) != ((self._item or {}).get("gid") or (self._item or {}).get("name")):
+            self._manual_stream = False
         prev = (self._item or {}).get("kind") if self._playing else None
         self._acct_wait = False
         self._align_cancel()
