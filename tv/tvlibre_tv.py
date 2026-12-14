@@ -2715,11 +2715,18 @@ class Player(QObject):
                 ahead = 0.0
             if ahead >= back + 0.5:
                 try:
+                    p0 = float(m.get("time-pos") or 0)
                     m.command("seek", round(back, 2), "relative+exact")
-                    print("direct : retour en arrière de %.1f s rattrapé après %.1f s" % (back, time.time() - t0), flush=True)
-                    PROBE.event("retour en arrière rattrapé", recul_s=round(back, 1), apres_s=round(time.time() - t0, 1))
+                    time.sleep(0.6)
+                    moved = float(m.get("time-pos") or 0) - p0
                 except Exception as e:
+                    moved, p0 = 0.0, None
                     print("direct : rattrapage impossible :", e, flush=True)
+                ok = moved >= back - 1.5          # (vérifié : la position a vraiment avancé, avant on le supposait)
+                print("direct : retour en arrière de %.1f s %s (avancé de %.1f s, après %.1f s)" % (
+                    back, "rattrapé" if ok else "NON rattrapé, le lecteur a refusé", moved, time.time() - t0), flush=True)
+                PROBE.event("retour en arrière rattrapé" if ok else "retour en arrière non rattrapé",
+                            recul_s=round(back, 1), avance_s=round(moved, 1))
                 return
             time.sleep(0.5)
         print("direct : retour en arrière de %.1f s non rattrapé (réserve %.1f s)" % (back, ahead), flush=True)
@@ -3052,7 +3059,10 @@ class Player(QObject):
     VOD_CACHE = {"demuxer-readahead-secs": "15", "demuxer-max-bytes": "80MiB", "demuxer-max-back-bytes": "40MiB",
                  "cache-pause-wait": "6", "cache-pause-initial": "yes", "network-timeout": "60"}
     LIVE_CACHE = {"demuxer-readahead-secs": "20", "demuxer-max-bytes": "150MiB", "demuxer-max-back-bytes": "50MiB",
-                  "cache-pause-wait": "2", "cache-pause-initial": "no", "network-timeout": "8"}
+                  "cache-pause-wait": "2", "cache-pause-initial": "no", "network-timeout": "8",
+                  # (14/12 : le rattrapage des retours en arrière était refusé, « Cannot seek in this stream » : un
+                  #  direct TS n'est pas déplaçable, sa réserve l'est quand on l'autorise)
+                  "demuxer-seekable-cache": "yes"}
 
     def _lavf(self, it):
         if self.mpv and self.external:
