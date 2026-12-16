@@ -766,6 +766,15 @@ class Catalog(QObject):
                     "label": ("%d:%02d:%02d" % (p // 3600, p % 3600 // 60, p % 60)) if p >= 3600 else "%d:%02d" % (p // 60, p % 60)}
         return {}
 
+    @Slot(str, str, result="QVariantMap")
+    def watchedOf(self, kind, vid):
+        """Avancement d'un épisode pour la liste de la fiche série : part vue (0 à 1), vu en entier"""
+        w = WATCH.get("%s:%s" % (kind, vid))
+        if not w or w.get("pos", 0) < 30:
+            return {}
+        f = min(1.0, w.get("pos", 0) / max(1, w.get("dur", 1)))
+        return {"progress": f, "done": f >= 0.95}
+
     @Slot(str, str)
     def forgetProgress(self, kind, vid):
         """Retire l'étiquette « En cours » d'un film, ou de toute une série (kind « series »)"""

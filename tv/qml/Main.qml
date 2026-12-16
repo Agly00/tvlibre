@@ -146,6 +146,39 @@ Window {
             for (var i = 0; i < seriesEpisodes.length; i++) if (seriesEpisodes[i].id === seriesResumeEp.id) { epIndex = i; break }
     }
     property int epIndex: 0
+    // Saisons (16/12, comme le téléphone) : sélecteur ◀ ▶ au-dessus de la liste, qui ne montre que la saison choisie
+    readonly property var seasonList: {
+        var out = []
+        for (var i = 0; i < seriesEpisodes.length; i++) {
+            var sn = String(seriesEpisodes[i].season || "1")
+            if (out.indexOf(sn) < 0) out.push(sn)
+        }
+        return out
+    }
+    readonly property string curSeason: seriesEpisodes[epIndex] ? String(seriesEpisodes[epIndex].season || "1") : (seasonList[0] || "1")
+    readonly property var seasonEps: {
+        var out = []
+        for (var i = 0; i < seriesEpisodes.length; i++)
+            if (String(seriesEpisodes[i].season || "1") === curSeason) out.push({ep: seriesEpisodes[i], gi: i})
+        return out
+    }
+    function seasonPos() { for (var i = 0; i < seasonEps.length; i++) if (seasonEps[i].gi === epIndex) return i; return 0 }
+    function goSeason(d) {
+        var si = seasonList.indexOf(curSeason) + d
+        if (si < 0 || si >= seasonList.length) return false
+        var sn = seasonList[si], first = -1
+        for (var i = 0; i < seriesEpisodes.length; i++) {
+            if (String(seriesEpisodes[i].season || "1") !== sn) continue
+            if (first < 0) first = i
+            if (seriesResumeEp.id && seriesEpisodes[i].id === seriesResumeEp.id) { first = i; break }
+        }
+        if (first >= 0) epIndex = first
+        return first >= 0
+    }
+    function epTitle(e) {
+        var t = String(e.name || e.title || "").replace(/^.*?S\d+\s*E\d+\s*[-–:·]?\s*/i, "").trim()
+        return t.length ? t : "Épisode " + (e.episode || "")
+    }
     property int epgTick: 0
 
     readonly property int gridCols: 4
@@ -494,10 +527,13 @@ Window {
             return
         }
         if (area === "episodes") {
-            if (k === "up") epIndex = Math.max(0, epIndex - 1)
-            else if (k === "down") epIndex = Math.min(seriesEpisodes.length - 1, epIndex + 1)
+            var sp = seasonPos()
+            if (k === "up") { if (sp > 0) epIndex = seasonEps[sp - 1].gi }
+            else if (k === "down") { if (sp < seasonEps.length - 1) epIndex = seasonEps[sp + 1].gi }
+            else if (k === "right") goSeason(1)
+            else if (k === "left") { if (!goSeason(-1)) { openSeries = null; area = backArea } }
             else if (k === "ok" && seriesEpisodes.length) { returnArea = "episodes"; player.play(seriesEpisodes[epIndex]); mode = "vod"; showBanner() }
-            else if (k === "back" || k === "left") { openSeries = null; area = backArea }
+            else if (k === "back") { openSeries = null; area = backArea }
             return
         }
         if (area === "rail") {
@@ -1098,26 +1134,58 @@ Window {
                           : seriesError ? "Le fournisseur n'a pas répondu (" + seriesError + ").  Retour, puis rouvrir la série."
                           : "Aucun épisode."
                 }
+                // sélecteur de saisons (◀ ▶)
+                Row {
+                    id: seasonRow
+                    visible: seasonList.length > 1
+                    x: 20; y: 486; spacing: 12
+                    Repeater {
+                        model: seasonList
+                        Rectangle {
+                            property bool cur: modelData === curSeason
+                            width: sTxt.implicitWidth + 44; height: 52; radius: 26
+                            color: cur ? "white" : "#26262c"
+                            Text { id: sTxt; anchors.centerIn: parent; text: "Saison " + modelData
+                                   color: cur ? "#111" : fg; font.pixelSize: 24; font.weight: cur ? Font.Bold : Font.Normal }
+                        }
+                    }
+                    Text { anchors.verticalCenter: parent.verticalCenter; leftPadding: 10; text: "◀ ▶ saison"; color: dim; font.pixelSize: 20 }
+                }
                 ListView {
                     id: epList
-                    x: 20; y: 490; width: parent.width - 40; height: parent.height - 500
-                    model: seriesEpisodes; currentIndex: epIndex; clip: true; spacing: 6
-                    highlightMoveDuration: 150
-                    preferredHighlightBegin: 0; preferredHighlightEnd: 200; highlightRangeMode: ListView.ApplyRange
+                    x: 20; y: seasonList.length > 1 ? 552 : 490; width: parent.width - 40; height: parent.height - y - 10
+                    model: seasonEps; currentIndex: seasonPos(); clip: true; spacing: 6
+                    highlightMoveDuration: 0
+                    preferredHighlightBegin: 70; preferredHighlightEnd: 270; highlightRangeMode: ListView.ApplyRange
                     delegate: Rectangle {
-                        width: epList.width; height: index === epIndex ? 118 : 60; radius: 14
-                        color: index === epIndex ? "white" : "transparent"
-                        property bool isResume: !!seriesResumeEp.id && modelData.id === seriesResumeEp.id
+                        property var e: modelData.ep
+                        property bool sel: modelData.gi === epIndex
+                        property bool isResume: !!seriesResumeEp.id && e.id === seriesResumeEp.id
+                        property var w: catalog.watchedOf("episode", String(e.id))
+                        width: epList.width; height: sel ? 124 : 64; radius: 14
+                        color: sel ? "white" : "#17171c"
+                        // numéro de l'épisode
+                        Text { x: 22; y: 14; width: 60; text: e.episode || ""; color: sel ? "#111" : accent; font.pixelSize: 30; font.weight: Font.Bold }
                         Text {
-                            x: 24; y: 14; width: parent.width - 48; elide: Text.ElideRight
-                            text: (isResume ? "▶ " : "") + "S" + modelData.season + " É" + modelData.episode + "   " + modelData.name
-                                  + (modelData.duration ? "   ·   " + modelData.duration : "")
-                            color: index === epIndex ? "#111" : fg; font.pixelSize: 26; font.weight: isResume ? Font.Bold : Font.Normal
+                            x: 86; y: 16; width: parent.width - 230; elide: Text.ElideRight
+                            text: (isResume ? "▶  " : "") + epTitle(e)
+                            color: sel ? "#111" : fg; font.pixelSize: 26; font.weight: isResume || sel ? Font.DemiBold : Font.Normal
                         }
                         Text {
-                            visible: index === epIndex; x: 24; y: 54; width: parent.width - 48
-                            text: modelData.plot || ""; wrapMode: Text.WordWrap; maximumLineCount: 2; elide: Text.ElideRight
+                            anchors.right: parent.right; anchors.rightMargin: 22; y: 18
+                            text: (w.done ? "✓ vu   " : "") + (e.duration ? String(e.duration).replace(/^00:/, "") : "")
+                            color: sel ? "#444" : dim; font.pixelSize: 22
+                        }
+                        Text {
+                            visible: sel; x: 86; y: 56; width: parent.width - 110
+                            text: e.plot || ""; wrapMode: Text.WordWrap; maximumLineCount: 2; elide: Text.ElideRight
                             color: "#333"; font.pixelSize: 21
+                        }
+                        // avancement (épisode commencé)
+                        Rectangle {
+                            visible: !!w.progress && !w.done
+                            anchors.bottom: parent.bottom; anchors.bottomMargin: 6; x: 86
+                            width: (parent.width - 110) * (w.progress || 0); height: 5; radius: 2; color: accent
                         }
                     }
                 }
