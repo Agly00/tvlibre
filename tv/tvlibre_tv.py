@@ -192,6 +192,56 @@ WATCH = WatchStore()
 
 # ---------------------------------------------------------------- catalogue
 
+# ---------------------------------------------------------------- versions d'un même titre (VF, VOSTFR, VO…)
+# 16/12 : sur la fiche d'un film ou d'une série, les autres versions du même titre (même nom sans marque de langue
+# ni de qualité, même année) ; règle reprise du téléphone (VOD.swift seriesKey / language), étendue aux films
+_V_LANG = re.compile(r"(?:^|[^a-z0-9])(vostfr|vost|vff|vfq|vfi|vf|truefrench|french|multi|vo|eng|english)(?=$|[^a-z0-9])")
+_V_QUAL = re.compile(r"(?:^|[^a-z0-9])(4k|uhd|2160p|fhd|1080p|hd|720p|sd|hdr|hdr10|dv|x265|x264|hevc|h265|bluray|webrip|web-dl|3d)(?=$|[^a-z0-9])")
+_V_YEAR = re.compile(r"(?:^|[^0-9])((?:19|20)\d\d)(?=$|[^0-9])")
+_V_PREFIX = re.compile(r"^\s*[\[\(|]?\s*(fr|en|us|uk|vf|vo)\s*[\]\)|:\-]")  # (« EN - Titre », « |FR| Titre »)
+_V_RANK = {"VF": 0, "MULTI": 1, "VOSTFR": 2, "VO": 3}
+
+
+def version_lang(name, cat=""):
+    """Langue d'une entrée du catalogue : marque dans le nom, sinon dans la catégorie (« VOSTFR », « US MOVIES »)"""
+    for src in (lineup.fold(name or ""), lineup.fold(cat or "")):
+        toks = _V_LANG.findall(src)
+        m = _V_PREFIX.match(src)
+        if m:
+            toks.append({"fr": "vf", "en": "vo", "us": "vo", "uk": "vo"}.get(m.group(1), m.group(1)))
+        if "vostfr" in toks or "vost" in toks:
+            return "VOSTFR"
+        if "multi" in toks:
+            return "MULTI"
+        if any(t in ("vo", "eng", "english", "en") for t in toks):
+            return "VO"
+        if toks:
+            return "VF"
+    if cat and lineup.country_of(cat, "") in ("us", "uk"):
+        return "VO"
+    return "VF"
+
+
+def version_quality(name):
+    q = _V_QUAL.findall(lineup.fold(name or ""))
+    for want, lab in ((("4k", "uhd", "2160p"), "4K"), (("fhd", "1080p"), "FHD"), (("hd", "720p"), "HD"), (("sd",), "SD")):
+        if any(t in want for t in q):
+            return lab
+    return ""
+
+
+def version_key(name):
+    """Titre sans langue, qualité, préfixe pays ni ponctuation, + année : « FR - Dune (2021) 4K » = « Dune VOSTFR 2021 »"""
+    f = lineup.fold(name or "")
+    y = _V_YEAR.findall(f)
+    f = re.sub(r"^\s*[\[\(|]?\s*[a-z]{2,3}\s*[\]\)|:\-]+\s*", " ", f)    # (« FR - », « |EN| », « [FR] »)
+    for _ in range(2):                                   # (marques collées : « vostfr 4k »)
+        f = _V_LANG.sub(" ", _V_QUAL.sub(" ", f))
+    if y:
+        f = f.replace(y[-1], " ")
+    return re.sub(r"[^a-z0-9]+", "", f) + "|" + (y[-1] if y else "")
+
+
 class Catalog(QObject):
     changed = Signal()
     epgReady = Signal(str)
@@ -200,6 +250,52 @@ class Catalog(QObject):
     regroupRequest = Signal()   # (série, épisodes, erreur) : chargés hors de l'interface
     infoReady = Signal(str, "QVariantMap")      # fiche d'un film (synopsis…), demandée à l'ouverture de la fiche
     notice = Signal(str)                        # message court à l'écran (téléchargement ajouté…)
+
+    siblingEpisodeReady = Signal("QVariantMap", str)
+
+    def _index_versions(self):
+        idx, by = {}, {}
+        for kind, lst in (("movie", getattr(self, "_all_movies", [])), ("series", getattr(self, "_all_series", []))):
+            for it in lst:
+                k = (kind, version_key(it.get("name")))
+                if k[1].startswith("|"):
+                    continue
+                if str(it["id"]) not in {str(x["id"]) for x in idx.get(k, [])}:
+                    idx.setdefault(k, []).append(it)
+                by[(kind, str(it["id"]))] = k
+        self._vidx, self._vby = idx, by
+
+    @Slot(str, str, result="QVariantList")
+    def versionsOf(self, kind, vid):
+        """Toutes les versions du titre (lui compris), VF d'abord ; libellé « VF », « VOSTFR · 4K »…"""
+        k = getattr(self, "_vby", {}).get((kind, str(vid)))
+        lst = list(getattr(self, "_vidx", {}).get(k, [])) if k else []
+        if len(lst) < 2:
+            return []
+        lst.sort(key=lambda it: (_V_RANK.get(it.get("lang") or version_lang(it.get("name")), 9), it.get("name")))
+        langs = [it.get("lang") or version_lang(it.get("name")) for it in lst]
+        out = []
+        for it, lg in zip(lst, langs):
+            lab = lg
+            if langs.count(lg) > 1:
+                q = version_quality(it.get("name"))
+                lab = lg + (" · " + q if q else " · %d" % (sum(1 for o in out if o["lang"] == lg) + 1))
+            out.append(dict(it, lang=lg, vlabel=lab))
+        return out
+
+    @Slot(str, int, int, float)
+    def requestSiblingEpisode(self, series_id, season, episode, start):
+        """Même épisode dans une autre version de la série (changement de version pendant la lecture)"""
+        def work():
+            try:
+                for e in self.episodes(series_id):
+                    if int(e.get("season") or 0) == season and int(e.get("episode") or 0) == episode:
+                        self.siblingEpisodeReady.emit(dict(e, _start=start), "")
+                        return
+                self.siblingEpisodeReady.emit({}, "épisode absent de cette version")
+            except Exception as ex:
+                self.siblingEpisodeReady.emit({}, str(ex)[:80])
+        threading.Thread(target=work, daemon=True).start()
 
     @Slot(str)
     def requestInfo(self, vid):
@@ -297,9 +393,11 @@ class Catalog(QObject):
         vods = self.xt.api("get_vod_streams") or []
         rows = {}
         for v in vods:
+            nm, cn = v.get("name") or "", vcats.get(str(v.get("category_id"))) or ""
             rows.setdefault(str(v.get("category_id")), []).append({
-                "id": str(v.get("stream_id")), "name": v.get("name") or "", "poster": v.get("stream_icon") or "",
-                "ext": v.get("container_extension") or "mp4", "kind": "movie", "added": int(v.get("added") or 0)})
+                "id": str(v.get("stream_id")), "name": nm, "poster": v.get("stream_icon") or "",
+                "ext": v.get("container_extension") or "mp4", "kind": "movie", "added": int(v.get("added") or 0),
+                "lang": version_lang(nm, cn)})
         self._all_movies = sum(rows.values(), [])
         recent = sorted(self._all_movies, key=lambda m: -m["added"])[:40]
         # rangées : les 30 premiers pour la fluidité (09/12 : 100, l'interface se figeait 13 s à l'ouverture des Films) ; la catégorie entière via « Tout (N) » (nom de la rangée)
@@ -313,9 +411,12 @@ class Catalog(QObject):
         series = self.xt.api("get_series") or []
         srows = {}
         for s in series:
+            nm, cn = s.get("name") or "", scats.get(str(s.get("category_id"))) or ""
             srows.setdefault(str(s.get("category_id")), []).append({
-                "id": str(s.get("series_id")), "name": s.get("name") or "", "poster": s.get("cover") or "", "kind": "series"})
+                "id": str(s.get("series_id")), "name": nm, "poster": s.get("cover") or "", "kind": "series",
+                "lang": version_lang(nm, cn)})
         self._all_series = sum(srows.values(), [])
+        self._index_versions()
         self._series_rows = []
         for k, v in srows.items():
             self._full["s:" + k] = v
@@ -374,6 +475,14 @@ class Catalog(QObject):
         self._movie_rows[0]["items"][2]["progress"] = 0.8
         self._series_rows = [{"title": t, "items": [film(i + 10 * j, "series") for i in range(14)]}
                              for j, t in enumerate(["Nouveautés", "Policier", "Comédie"])]
+        for row in self._movie_rows + self._series_rows:      # (démo : versions VOSTFR et VO du premier titre)
+            a = row["items"][0]
+            a["lang"] = "VF"
+            row["items"][1:1] = [dict(a, id=a["id"] + "st", name=a["name"] + " VOSTFR", lang="VOSTFR"),
+                                 dict(a, id=a["id"] + "vo", name=a["name"] + " (VO)", lang="VO")]
+        self._all_movies = sum((r["items"] for r in self._movie_rows), [])
+        self._all_series = sum((r["items"] for r in self._series_rows), [])
+        self._index_versions()
         for chans in self._channels.values():
             for c in chans:
                 self._epg[c["id"]] = {"now": rnd.choice(["Journal", "Magazine", "Film : " + rnd.choice(words), "Série", "Match en direct", "Documentaire"]),
@@ -2169,6 +2278,8 @@ class Player(QObject):
             print("lecture : « %s » déjà demandée il y a moins de 3 s, ignorée" % it.get("name", ""), flush=True)
             return
         self._last_play = (key, time.time())
+        if it.get("kind") == "episode" and "_subs" not in it and (self._item or {}).get("kind") == "episode":
+            it["_subs"] = self._item.get("_subs") or "no"     # (épisode suivant : mêmes sous-titres)
         # (11/12 : un flux choisi à la main sur Arte laissait le mode automatique coupé pour toutes les chaînes
         #  suivantes : TF1 restait sur un son à 9 kbit/s ; chaque nouvelle chaîne repart en automatique)
         if it.get("kind") != "live" or (it.get("gid") or it.get("name")) != ((self._item or {}).get("gid") or (self._item or {}).get("name")):
@@ -2186,7 +2297,10 @@ class Player(QObject):
             it["streams"] = FLUX_OK.order(it.get("gid") or it.get("name", ""), it["streams"])
             it["id"], it["url"], it["_tried"] = it["streams"][0]["id"] or it["id"], it["streams"][0]["url"], 1
         start = 0.0
-        if it["kind"] in ("movie", "episode") and not it.get("_from_start"):
+        self._subs_done = False
+        if it.get("_start"):
+            start = max(0.0, float(it["_start"]) - 3)      # (changement de version : même minute)
+        elif it["kind"] in ("movie", "episode") and not it.get("_from_start"):
             w = WATCH.get(it["kind"] + ":" + it["id"])
             if w and 60 < w.get("pos", 0) < w.get("dur", 1) * 0.95:
                 start = w["pos"] - 5
@@ -2350,6 +2464,7 @@ class Player(QObject):
         @self.mpv.property_observer("track-list")
         def _tracks(_n, v):
             self._tracks = v or []
+            self._apply_subs()
             self.tracksChanged.emit()
 
         @self.mpv.event_callback("end-file")
@@ -3324,6 +3439,27 @@ class Player(QObject):
                         "selected": bool(t.get("selected"))})
         return out
 
+    def _apply_subs(self):
+        """Sous-titres choisis sur la fiche (16/12) : « no » = aucun (sauf sous-titres forcés : passages en langue
+        étrangère), « fr » = français complets. Appliqué une fois par lecture, dès que mpv connaît les pistes."""
+        it = self._item or {}
+        if getattr(self, "_subs_done", True) or it.get("kind") not in ("movie", "episode") or not self.mpv:
+            return
+        subs = [t for t in (self._tracks or []) if t.get("type") == "sub"]
+        if not any(t.get("type") in ("audio", "video") for t in (self._tracks or [])):
+            return                                   # (pistes pas encore connues)
+        self._subs_done = True
+        fr = [t for t in subs if (t.get("lang") or "").lower() in ("fr", "fre", "fra")]
+        want = it.get("_subs") or "no"
+        if want == "fr":
+            full = [t for t in fr if not t.get("forced")] or fr
+            sid = full[0]["id"] if full else None
+        else:
+            forced = [t for t in fr if t.get("forced")]
+            sid = forced[0]["id"] if forced else None
+        self.mpv.send(["set_property", "sid", sid if sid else "no"])
+        print("sous-titres : %s → %s" % (want, sid or "aucun"), flush=True)
+
     @Slot(str, int)
     def selectTrack(self, kind, tid):
         """kind « audio » ou « sub » ; tid 0 = sous-titres désactivés"""
@@ -3543,6 +3679,8 @@ class Remote(QObject):
     searchRequest = Signal(str)
     # télécommande adaptative du téléphone : ce que la télé montre, et les commandes propres à chaque écran
     episodeRequest = Signal(int)
+    versionRequest = Signal(int)        # (téléphone : version choisie sur la fiche ou pendant la lecture)
+    subsRequest = Signal(str)           # (téléphone : sous-titres « no » ou « fr » sur la fiche)
     browseRequest = Signal(str)          # chaîne centrée dans la liste du téléphone : aperçu sur la télé
     zapRequest = Signal(int)
     mireRequest = Signal()
@@ -3876,6 +4014,12 @@ def serve_remote(remote, player, port=8091):
                                         "ecran": remote._ctx, "pistes": player.tracks if player._playing else [],
                                         "etat": {k: v for k, v in (player._vod_state or {}).items()
                                                  if k in ("show", "title", "detail")}})
+            if u.path == "/version" and q.get("i", "").isdigit():
+                remote.versionRequest.emit(int(q["i"]))
+                return self.reply(200, {"ok": True})
+            if u.path == "/soustitres" and q.get("v") in ("no", "fr"):
+                remote.subsRequest.emit(q["v"])
+                return self.reply(200, {"ok": True})
             if u.path == "/piste" and q.get("type") in ("audio", "sub"):
                 player.selectTrack(q["type"], int(q.get("id") or 0))
                 return self.reply(200, {"ok": True})

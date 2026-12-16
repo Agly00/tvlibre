@@ -49,8 +49,53 @@ Window {
     property int detailBtn: 0
     property string noticeText: ""
     function openMovie(it) { console.log("fiche film : " + it.name + " (" + it.id + ")")
-                             detailItem = it; detailInfo = ({}); detailBtn = 0; area = "detail"; catalog.requestInfo(it.id)
+                             detailVersions = catalog.versionsOf("movie", String(it.id)); subPref = "no"; subsTouched = false
+                             sheetFocus = ""
+                             showMovie(it); detailBtn = 0; area = "detail" }
+    function showMovie(it) { detailItem = it; detailInfo = ({}); catalog.requestInfo(it.id)
                              detailResume = catalog.resumeOf("movie", String(it.id)) }
+    // Versions du même titre (VF, VOSTFR, VO…) et sous-titres, sur la fiche (16/12). Préférence : la version de
+    // l'affiche ouverte, sans sous-titres (une VO passe en sous-titres français tant qu'on n'y a pas touché).
+    property var detailVersions: []
+    property var seriesVersions: []
+    property string subPref: "no"
+    property bool subsTouched: false
+    property string sheetFocus: ""            // "" (boutons ou épisodes), "subs", "version"
+    property var pendingEp: null              // (changement de version de série : même saison, même épisode)
+    function versionIndex(list, it) {
+        for (var i = 0; i < list.length; i++) if (it && String(list[i].id) === String(it.id)) return i
+        return 0
+    }
+    function verLabel(list, it) { return list.length ? list[versionIndex(list, it)].vlabel : "" }
+    function subLabel() { return subPref === "fr" ? "Français" : "Aucun" }
+    function sheetUp() {
+        var vs = area === "detail" ? detailVersions : seriesVersions
+        if (sheetFocus === "") sheetFocus = "subs"
+        else if (sheetFocus === "subs" && vs.length > 1) sheetFocus = "version"
+    }
+    function sheetDown() { sheetFocus = sheetFocus === "version" ? "subs" : "" }
+    function setSubs(v) { subPref = v; subsTouched = true }
+    function pickVersion(i) {
+        var vs = area === "detail" ? detailVersions : seriesVersions
+        var v = vs[i]
+        if (!v) return
+        if (!subsTouched) subPref = v.lang === "VO" ? "fr" : "no"
+        if (area === "detail") { if (String(v.id) !== String(detailItem.id)) showMovie(v) }
+        else if (openSeries && String(v.id) !== String(openSeries.id)) {
+            var cur = seriesEpisodes[epIndex]
+            pendingEp = cur ? {season: cur.season, episode: cur.episode} : null
+            openSeriesSheet(v, true)
+        }
+    }
+    function sheetSide(d) {
+        if (sheetFocus === "subs") setSubs(subPref === "fr" ? "no" : "fr")
+        else if (sheetFocus === "version") {
+            var vs = area === "detail" ? detailVersions : seriesVersions
+            var cur = area === "detail" ? detailItem : openSeries
+            pickVersion((versionIndex(vs, cur) + d + vs.length) % vs.length)
+        }
+    }
+    function withSubs(it) { return Object.assign({}, it, {_subs: subPref}) }
     // Film déjà commencé : « Reprendre à … », « Depuis le début » (08/12). Retirer d'« En cours » : appui long sur
     // l'affiche dans la rangée (09/12), plus sur la fiche.
     property var detailResume: ({})
@@ -124,7 +169,9 @@ Window {
     // La fiche s'ouvre tout de suite ; les épisodes arrivent du fournisseur sans bloquer la télécommande
     property bool seriesLoading: false
     property string seriesError: ""
-    function openSeriesSheet(it) {
+    function openSeriesSheet(it, keep) {
+        if (!keep) { seriesVersions = catalog.versionsOf("series", String(it.id)); subPref = "no"; subsTouched = false
+                     sheetFocus = ""; pendingEp = null }
         openSeries = it
         seriesForgetFocus = false
         seriesEpisodes = []
@@ -142,7 +189,11 @@ Window {
         seriesInfo = catalog.seriesMeta(id)
         seriesResumeEp = catalog.seriesResume(id)
         epIndex = 0
-        if (seriesResumeEp.id)
+        if (pendingEp) {
+            for (var j = 0; j < seriesEpisodes.length; j++)
+                if (seriesEpisodes[j].season === pendingEp.season && seriesEpisodes[j].episode === pendingEp.episode) { epIndex = j; break }
+            pendingEp = null
+        } else if (seriesResumeEp.id)
             for (var i = 0; i < seriesEpisodes.length; i++) if (seriesEpisodes[i].id === seriesResumeEp.id) { epIndex = i; break }
     }
     property int epIndex: 0
@@ -298,6 +349,23 @@ Window {
             c.serie = {nom: openSeries.name || "", episodes: eps, index: epIndex, chargement: seriesLoading}
         }
         if (detailItem && area === "detail") c.fiche = {nom: detailItem.name || ""}
+        // versions et sous-titres (fiche, ou lecture en cours) pour les boutons du téléphone
+        var vl = [], vi = 0
+        if (mode === "vod") {
+            var pv = playVersions(), pit = player.item || {}
+            for (var q = 0; q < pv.length; q++) {
+                vl.push(pv[q].vlabel)
+                if (String(pv[q].id) === String(pit.kind === "movie" ? pit.id : pit.series)) vi = q
+            }
+        } else if (area === "detail" && detailItem) {
+            for (var q2 = 0; q2 < detailVersions.length; q2++) vl.push(detailVersions[q2].vlabel)
+            vi = versionIndex(detailVersions, detailItem)
+        } else if (area === "episodes" && openSeries) {
+            for (var q3 = 0; q3 < seriesVersions.length; q3++) vl.push(seriesVersions[q3].vlabel)
+            vi = versionIndex(seriesVersions, openSeries)
+        }
+        if (vl.length > 1 || (mode !== "vod" && (area === "detail" || area === "episodes")))
+            c.versions = {liste: vl, index: vi, soustitres: subPref, fiche: mode !== "vod"}
         if (mode === "live" && liveList.length) {
             var ch = liveList[liveIndex] || {}, g = epg(ch.id || "")
             var v = []
@@ -319,8 +387,13 @@ Window {
             if (!openSeries || i < 0 || i >= seriesEpisodes.length) return
             epIndex = i; returnArea = "episodes"
             if (area !== "episodes") area = "episodes"
-            player.play(seriesEpisodes[i]); mode = "vod"; showBanner()
+            player.play(withSubs(seriesEpisodes[i])); mode = "vod"; showBanner()
         }
+        function onVersionRequest(i) {
+            if (mode === "vod") { playVersion(i); return }
+            if (area === "detail" || area === "episodes") pickVersion(i)
+        }
+        function onSubsRequest(v) { if (area === "detail" || area === "episodes") setSubs(v) }
         function onZapRequest(i) {
             if (!liveList.length || i < 0 || i >= liveList.length) return
             playLive(liveList, i)
@@ -425,6 +498,45 @@ Window {
     property bool tracksOpen: false
     property int trackIndex: 0
     // (09/12) + Flux de la chaîne en direct, avec mode automatique activable ; + Vidéo quand le fichier en a plusieurs
+    // Version pendant la lecture (VF ↔ VO…) : l'autre fichier repart à la même minute
+    function playVersions() {
+        var it = player.item || {}
+        if (it.kind === "movie") return catalog.versionsOf("movie", String(it.id))
+        if (it.kind === "episode" && it.series) return catalog.versionsOf("series", String(it.series))
+        return []
+    }
+    function playVersion(i) {
+        var it = player.item || {}, vs = playVersions(), v = vs[i]
+        if (!v) return
+        var subs = it._subs || subPref
+        if (it.kind === "movie") {
+            if (String(v.id) === String(it.id)) return
+            if (returnArea === "detail") detailItem = v
+            showToast("Version " + v.vlabel + "…")
+            player.play(Object.assign({}, v, {_start: player.position, _subs: subs}))
+        } else {
+            if (String(v.id) === String(it.series)) return
+            showToast("Version " + v.vlabel + "…")
+            pendingSwitch = {series: v, subs: subs}
+            catalog.requestSiblingEpisode(String(v.id), it.season, it.episode, player.position)
+        }
+    }
+    property var pendingSwitch: null
+    Connections {
+        target: catalog
+        function onSiblingEpisodeReady(ep, err) {
+            var ps = pendingSwitch; pendingSwitch = null
+            if (!ps || mode !== "vod") return
+            if (!ep.id) { showToast("Pas cet épisode dans la version " + ps.series.vlabel); return }
+            if (returnArea === "episodes") {
+                var cur = player.item || {}
+                pendingEp = {season: cur.season, episode: cur.episode}
+                seriesVersions = catalog.versionsOf("series", String(ps.series.id))
+                openSeriesSheet(ps.series, true)
+            }
+            player.play(Object.assign({}, ep, {_subs: ps.subs}))
+        }
+    }
     function trackItems() {
         var t = player.tracks, v = [], a = [], subs = [], anySub = false, head = []
         for (var i = 0; i < t.length; i++) {
@@ -436,12 +548,16 @@ Window {
         if (mode === "live") {
             head = [{ type: "auto", id: 0, label: "Automatique (selon les pannes)", selected: player.autoStream }]
                 .concat(player.streamChoices)
-        } else if (v.length > 1) {
-            head = [{ type: "video", id: -1, label: "Automatique", selected: false }].concat(v)
+        } else {
+            var pv = playVersions(), it = player.item || {}
+            for (var j = 0; j < pv.length; j++)
+                head.push({ type: "version", id: j, label: pv[j].vlabel + "  ·  " + pv[j].name,
+                            selected: String(pv[j].id) === String(it.kind === "movie" ? it.id : it.series) })
+            if (v.length > 1) head = head.concat([{ type: "video", id: -1, label: "Automatique", selected: false }]).concat(v)
         }
         return head.concat(a).concat([{ type: "sub", id: 0, label: "Sous-titres désactivés", selected: !anySub }]).concat(subs)
     }
-    function sect(t) { return t === "auto" || t === "stream" ? "Flux" : t === "video" ? "Image" : t === "audio" ? "Langue" : "Sous-titres" }
+    function sect(t) { return t === "auto" || t === "stream" ? "Flux" : t === "version" ? "Version" : t === "video" ? "Image" : t === "audio" ? "Langue" : "Sous-titres" }
     function trackKey(k) {
         var items = trackItems()
         if (k === "up") trackIndex = Math.max(0, trackIndex - 1)
@@ -451,6 +567,7 @@ Window {
             if (!it) return
             if (it.type === "auto") player.setAutoStream(!player.autoStream)
             else if (it.type === "stream") player.selectStream(it.id)
+            else if (it.type === "version") { tracksOpen = false; playVersion(it.id) }
             else if (it.type === "video" && it.id < 0) player.selectTrack("video", 1)
             else player.selectTrack(it.type, it.id)
         }
@@ -511,14 +628,18 @@ Window {
         // Touche Menu : retour direct au rail des sections (Direct, Films…), d'où qu'on soit dans les menus
         if (k === "menu") { detailItem = null; openSeries = null; area = "rail"; return }
         if (area === "detail") {
+            if (k === "up") { sheetUp(); return }
+            if (k === "down") { sheetDown(); return }
+            if (sheetFocus !== "" && (k === "left" || k === "right")) { sheetSide(k === "right" ? 1 : -1); return }
+            if (sheetFocus !== "" && (k === "ok" || k === "play")) { sheetFocus = ""; return }
             if (k === "left") detailBtn = Math.max(0, detailBtn - 1)
             else if (k === "right") detailBtn = Math.min(detailButtons.length - 1, detailBtn + 1)
             else if (k === "ok" || k === "play") {
                 // la fiche reste ouverte derrière la lecture : Retour y ramène (synopsis, Lire), d'où qu'on soit venu
                 var b = (detailButtons[detailBtn] || {}).k
-                if (b === "play" || b === "resume") { returnArea = "detail"; player.play(detailItem); mode = "vod"; showBanner() }
+                if (b === "play" || b === "resume") { returnArea = "detail"; player.play(withSubs(detailItem)); mode = "vod"; showBanner() }
                 else if (b === "start") {
-                    var it0 = Object.assign({}, detailItem); it0._from_start = true
+                    var it0 = withSubs(detailItem); it0._from_start = true
                     returnArea = "detail"; player.play(it0); mode = "vod"; showBanner()
                 }
                 else catalog.download(detailItem)
@@ -528,11 +649,19 @@ Window {
         }
         if (area === "episodes") {
             var sp = seasonPos()
-            if (k === "up") { if (sp > 0) epIndex = seasonEps[sp - 1].gi }
+            if (sheetFocus !== "") {
+                if (k === "up") sheetUp()
+                else if (k === "down") sheetDown()
+                else if (k === "left" || k === "right") sheetSide(k === "right" ? 1 : -1)
+                else if (k === "ok" || k === "play") sheetFocus = ""
+                else if (k === "back") { openSeries = null; area = backArea }
+                return
+            }
+            if (k === "up") { if (sp > 0) epIndex = seasonEps[sp - 1].gi; else sheetUp() }
             else if (k === "down") { if (sp < seasonEps.length - 1) epIndex = seasonEps[sp + 1].gi }
             else if (k === "right") goSeason(1)
             else if (k === "left") { if (!goSeason(-1)) { openSeries = null; area = backArea } }
-            else if (k === "ok" && seriesEpisodes.length) { returnArea = "episodes"; player.play(seriesEpisodes[epIndex]); mode = "vod"; showBanner() }
+            else if ((k === "ok" || k === "play") && seriesEpisodes.length) { returnArea = "episodes"; player.play(withSubs(seriesEpisodes[epIndex])); mode = "vod"; showBanner() }
             else if (k === "back") { openSeries = null; area = backArea }
             return
         }
@@ -1125,6 +1254,15 @@ Window {
                     Text { visible: !!seriesResumeEp.id; color: accent; font.pixelSize: 24; font.weight: Font.DemiBold
                            text: "▶  Reprendre S" + seriesResumeEp.season + " É" + seriesResumeEp.episode + "  " + (seriesResumeEp.name || "")
                                  + "  (" + Math.round((seriesResumeEp.progress || 0) * 100) + " %)" }
+                    Row {
+                        spacing: 16
+                        OptRow { visible: seriesVersions.length > 1; label: "Version"; value: verLabel(seriesVersions, openSeries)
+                                 focused: sheetFocus === "version" }
+                        OptRow { label: "Sous-titres"; value: subLabel(); focused: sheetFocus === "subs" }
+                        Text { anchors.verticalCenter: parent.verticalCenter
+                               text: sheetFocus ? "◀ ▶ changer · ▼ revenir aux épisodes" : "▲ depuis le 1er épisode : version, sous-titres"
+                               color: dim; font.pixelSize: 20 }
+                    }
                 }
                 Text {
                     visible: seriesLoading || seriesEpisodes.length === 0
@@ -1163,7 +1301,7 @@ Window {
                         property bool isResume: !!seriesResumeEp.id && e.id === seriesResumeEp.id
                         property var w: catalog.watchedOf("episode", String(e.id))
                         width: epList.width; height: sel ? 124 : 64; radius: 14
-                        color: sel ? "white" : "#17171c"
+                        color: sel ? (sheetFocus === "" ? "white" : "#d8d8dc") : "#17171c"
                         // numéro de l'épisode
                         Text { x: 22; y: 14; width: 60; text: e.episode || ""; color: sel ? "#111" : accent; font.pixelSize: 30; font.weight: Font.Bold }
                         Text {
@@ -1444,6 +1582,21 @@ Window {
             onTriggered: { if (groupChannels.length) { gridIndex = 2; playLive(groupChannels, 2) } }
         }
 
+        // Ligne de réglage de fiche (Version, Sous-titres) : ◀ valeur ▶, en blanc quand elle a le focus
+        component OptRow: Rectangle {
+            property string label: ""
+            property string value: ""
+            property bool focused: false
+            property bool many: true
+            width: optTxt.implicitWidth + 60; height: 58; radius: 29
+            color: focused ? "white" : "#26262c"
+            Text {
+                id: optTxt; anchors.centerIn: parent
+                text: label + "   " + (many ? "◀  " : "") + value + (many ? "  ▶" : "")
+                color: parent.focused ? "#111" : "white"; font.pixelSize: 25; font.weight: Font.DemiBold
+            }
+        }
+
         // Fiche film
         Rectangle {
             anchors.fill: parent; color: "#f00c0c10"; z: 900
@@ -1472,14 +1625,22 @@ Window {
                         text: (detailInfo.director ? "Réalisation : " + detailInfo.director + "   " : "") + (detailInfo.cast ? "Avec : " + detailInfo.cast : "")
                     }
                     Row {
+                        spacing: 16
+                        OptRow { visible: detailVersions.length > 1; label: "Version"; value: verLabel(detailVersions, detailItem)
+                                 focused: sheetFocus === "version" }
+                        OptRow { label: "Sous-titres"; value: subLabel(); focused: sheetFocus === "subs" }
+                        Text { anchors.verticalCenter: parent.verticalCenter; text: sheetFocus ? "◀ ▶ changer · ▼ revenir" : "▲ version, sous-titres"
+                               color: "#888"; font.pixelSize: 20 }
+                    }
+                    Row {
                         spacing: detailButtons.length > 2 ? 16 : 30
                         Repeater {
                             model: detailButtons
                             Rectangle {
                                 width: detailButtons.length > 2 ? 305 : 300; height: 80; radius: 16
-                                color: detailBtn === index ? "white" : "#2c2c33"
+                                color: detailBtn === index && sheetFocus === "" ? "white" : "#2c2c33"
                                 Text { anchors.centerIn: parent; text: modelData.t; font.pixelSize: detailButtons.length > 2 ? 23 : 30; font.weight: Font.DemiBold
-                                       color: detailBtn === index ? "#111" : "white" }
+                                       color: detailBtn === index && sheetFocus === "" ? "#111" : "white" }
                             }
                         }
                     }
