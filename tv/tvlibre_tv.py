@@ -279,8 +279,13 @@ class Catalog(QObject):
             lab = lg
             if langs.count(lg) > 1:
                 q = version_quality(it.get("name"))
-                lab = lg + (" · " + q if q else " · %d" % (sum(1 for o in out if o["lang"] == lg) + 1))
+                lab = lg + (" · " + q if q else "")       # (« VF » et « VF · 4K », pas « VF · 1 »)
             out.append(dict(it, lang=lg, vlabel=lab))
+        for o in out:                                       # (même libellé deux fois : numérotés)
+            same = [x for x in out if x["vlabel"] == o["vlabel"]]
+            if len(same) > 1:
+                for n, x in enumerate(same, 1):
+                    x["vlabel"] = "%s · %d" % (x["vlabel"].split(" · #")[0], n)
         return out
 
     @Slot(str, int, int, float)
