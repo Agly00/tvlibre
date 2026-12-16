@@ -2317,6 +2317,17 @@ class Player(QObject):
     def _attach(self):
         @self.mpv.property_observer("time-pos")
         def _pos(_n, v):
+            # Après un saut, mpv annonce encore un moment l'ancienne position (ou 0) : le curseur revenait en arrière
+            # avant d'aller au bon endroit (16/12). On garde la cible jusqu'à ce que mpv y soit, 8 s au plus.
+            tgt = getattr(self, "_seek_target", None)
+            if tgt is not None:
+                if v is not None and abs(v - tgt) < 4:
+                    self._seek_target = None
+                elif time.monotonic() - self._seek_t < 8:
+                    self._tpos = v
+                    return
+                else:
+                    self._seek_target = None
             self._pos = v or 0.0
             self._tpos = v
             if v:
@@ -2424,6 +2435,7 @@ class Player(QObject):
             os._exit(1)
         pos, url, it = self._pos, self._cur_url, self._item
         self._tpos, self._cache_wait, self._t_load = None, False, time.time()
+        self._seek_target = None
         self._spawn_external()
         if self.window is not None and not DRM_VIDEO:  # cage met la nouvelle fenêtre au-dessus : on remonte l'interface
             self.window.hide()
@@ -3395,6 +3407,7 @@ class Player(QObject):
                 self.mpv.send(["set_property", "pause", False])
         self._scrub_held = False
         self._pos = s
+        self._seek_target, self._seek_t = s, time.monotonic()
         self.tick.emit()
 
     @Slot(bool)
