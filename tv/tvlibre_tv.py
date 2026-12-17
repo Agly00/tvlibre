@@ -1525,6 +1525,8 @@ class MpvProc:
                 if 2.5 <= back <= 90:
                     LIVE_REWIND.append((time.time(), back))
                     PROBE.event("retour en arrière", recul_s=round(back, 1))
+                elif -60 <= back <= -1.5:
+                    LIVE_JUMP.append(time.time())          # (trou dans le son : voir _jump_check)
             if "Will reconnect" in line and time.time() - self.__dict__.get("_last_rc", 0) > 5:
                 self.__dict__["_last_rc"] = time.time()            # (une note toutes les 5 s au plus)
                 PROBE.event("reconnexion", detail=line[-160:])
@@ -2103,6 +2105,9 @@ MPV_ERR = ["", 0.0]                   # dernière erreur réseau de mpv (texte, 
 # serveur renvoie le direct à partir de sa réserve, ~15 s plus tôt ; mpv le voit (« Invalid audio PTS a -> b ») et
 # rejoue ces secondes. (heure, recul en s)
 LIVE_REWIND = collections.deque(maxlen=50)
+# Trous réguliers dans le son du direct (17/12 LCI flux 1 : « Invalid audio PTS 6.3 -> 10 », « 16.3 -> 20 »… toutes
+# les 10 s ; le son revenait par à-coups sur une image qui semblait chercher le signal, sans changement de flux).
+LIVE_JUMP = collections.deque(maxlen=50)
 # Wi-Fi du Raspberry vu par le gardien du relais (09/12 : coupé, la télécommande du téléphone ne passait plus et
 # l'image restait figée sans un mot). {"down": bool, "since": s, "etape": n}
 NET = {"down": False, "since": 0, "etape": 0, "cause": "wifi"}
@@ -2689,7 +2694,8 @@ class Player(QObject):
             self._rewind_check(it, m, now)
             if started:
                 self._audio_check(it, m, now)
-                if self._filler_check(it, m, now) or self._lang_check(it, m, now) or self._abr_check(it, m, now):
+                if (self._filler_check(it, m, now) or self._lang_check(it, m, now) or self._abr_check(it, m, now)
+                        or self._jump_check(it, m, now)):
                     continue
             err, et = MPV_ERR
             fatal = bool(err) and et >= self._t_load and self.FATAL.search(err) and (
@@ -2798,6 +2804,32 @@ class Player(QObject):
     # langue non déclarée) : moyenne du débit son sur les 12 premières secondes ; sous 48 kbit/s en automatique,
     # flux suivant et ce flux en dernier pour 6 h (un son normal fait 96 à 256 kbit/s)
     ABR_MIN = 48
+
+    JUMP_N, JUMP_WIN = 3, 45
+
+    def _jump_check(self, it, m, now):
+        """3 trous dans le son en 45 s sur le même flux : flux cassé (morceaux de son tronqués) → flux suivant ;
+        écarté 6 h, pas pour toujours (panne passagère du fournisseur)"""
+        if getattr(self, "_jump_done", None) == self._t_load:
+            return False
+        recent = [t for t in LIVE_JUMP if t >= max(self._t_load + 2, now - self.JUMP_WIN)]
+        if len(recent) < self.JUMP_N:
+            return False
+        self._jump_done = self._t_load
+        st = it.get("streams") or []
+        k = max(1, it.get("_tried", 1))
+        manual = getattr(self, "_manual_stream", False)
+        print("direct : %d trous dans le son en %d s sur le flux %d/%d (%s)%s" % (
+            len(recent), self.JUMP_WIN, k, len(st), st[k - 1].get("name", "") if st and k <= len(st) else "",
+            "" if manual or len(st) < 2 else " : flux suivant"), flush=True)
+        PROBE.event("son haché", trous=len(recent), flux=k)
+        if st and k <= len(st):
+            FLUX_OK.mark_bad(it.get("gid") or it.get("name", ""), st[k - 1])
+        if manual or len(st) < 2:
+            return False
+        self._filler_url = self._cur_url
+        self.liveStuck.emit("son haché : flux en panne chez le fournisseur")
+        return True
 
     def _abr_check(self, it, m, now):
         if getattr(self, "_abr_load", None) != self._t_load:
