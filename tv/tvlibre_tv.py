@@ -13,6 +13,7 @@ Lancement :
 import argparse
 import hashlib
 import json
+import looplive
 import soundalign
 import synccheck
 import os
@@ -1527,6 +1528,9 @@ class MpvProc:
                     PROBE.event("retour en arrière", recul_s=round(back, 1))
                 elif -60 <= back <= -1.5:
                     LIVE_JUMP.append(time.time())          # (trou dans le son : voir _jump_check)
+            rc = looplive.recoil(line)
+            if rc is not None:
+                LIVE_RECOIL.append((time.time(), rc))
             if "Will reconnect" in line and time.time() - self.__dict__.get("_last_rc", 0) > 5:
                 self.__dict__["_last_rc"] = time.time()            # (une note toutes les 5 s au plus)
                 PROBE.event("reconnexion", detail=line[-160:])
@@ -2108,6 +2112,8 @@ LIVE_REWIND = collections.deque(maxlen=50)
 # Trous réguliers dans le son du direct (17/12 LCI flux 1 : « Invalid audio PTS 6.3 -> 10 », « 16.3 -> 20 »… toutes
 # les 10 s ; le son revenait par à-coups sur une image qui semblait chercher le signal, sans changement de flux).
 LIVE_JUMP = collections.deque(maxlen=50)
+# Reculs de l'image (heure, horodatage) : boucle du fournisseur, voir looplive.py
+LIVE_RECOIL = collections.deque(maxlen=80)
 # Wi-Fi du Raspberry vu par le gardien du relais (09/12 : coupé, la télécommande du téléphone ne passait plus et
 # l'image restait figée sans un mot). {"down": bool, "since": s, "etape": n}
 NET = {"down": False, "since": 0, "etape": 0, "cause": "wifi"}
@@ -2681,7 +2687,8 @@ class Player(QObject):
                 pass
             st = it.get("streams") or []
             k = max(1, it.get("_tried", 1))
-            if started and idle < 2 and st and k <= len(st) and getattr(self, "_filler_url", None) != self._cur_url:
+            if started and idle < 2 and st and k <= len(st) and getattr(self, "_filler_url", None) != self._cur_url \
+                    and getattr(self, "_loop_load", None) != self._t_load:
                 FLUX_OK.mark(it.get("gid") or it.get("name", ""), st[k - 1])
             if NET["down"]:
                 # Wi-Fi coupé : changer de flux ne sert à rien, on attend son retour (la chaîne repart seule)
@@ -2691,10 +2698,14 @@ class Player(QObject):
                 last_move, self._t_load = now, max(self._t_load, now - 1)
                 continue
             self._live_st = self._live_state(it, started, idle, now)
+            if getattr(self, "_loop_load", None) == self._t_load:      # (tous les flux en boucle : dit à l'écran)
+                self._live_st = {"show": True, "title": "%s en panne chez le fournisseur" % it.get("name", "Chaîne"),
+                                 "detail": "il renvoie le même extrait en boucle, sur tous les flux de la chaîne",
+                                 "reserve": "", "low": False, "ahead": 0}
             self._rewind_check(it, m, now)
             if started:
                 self._audio_check(it, m, now)
-                if (self._filler_check(it, m, now) or self._lang_check(it, m, now) or self._abr_check(it, m, now)
+                if (self._loop_check(it, m, now) or self._filler_check(it, m, now) or self._lang_check(it, m, now) or self._abr_check(it, m, now)
                         or self._jump_check(it, m, now)):
                     continue
             err, et = MPV_ERR
@@ -2804,6 +2815,39 @@ class Player(QObject):
     # langue non déclarée) : moyenne du débit son sur les 12 premières secondes ; sous 48 kbit/s en automatique,
     # flux suivant et ce flux en dernier pour 6 h (un son normal fait 96 à 256 kbit/s)
     ABR_MIN = 48
+
+    def _loop_check(self, it, m, now):
+        """Même morceau renvoyé sans fin par le fournisseur (28/12 LCI) → flux suivant, même si le flux avait été
+        choisi à la main (il n'y a plus de direct dessus) ; écarté 6 h. Tous en boucle : on le dit, sans recharger."""
+        if getattr(self, "_loop_load", None) == self._t_load or now - getattr(self, "_loop_t", 0) < 2:
+            return False
+        self._loop_t = now
+        p = looplive.period([ts for t, ts in list(LIVE_RECOIL) if t >= max(self._t_load + 1, now - 150)])
+        if p is None:
+            self._loop_no = None
+            return False
+        same = looplive.repeats(soundalign.read_env(), p)
+        if same is False:
+            if getattr(self, "_loop_no", None) != self._t_load:
+                self._loop_no = self._t_load
+                print("direct : image qui recule toutes les %.2f s, mais le son ne se répète pas : flux gardé" % p, flush=True)
+            return False
+        st = it.get("streams") or []
+        k = max(1, it.get("_tried", 1))
+        last = len(st) < 2 or (k >= len(st) and self._cycles >= 1)
+        print("direct : le fournisseur renvoie le même extrait de %.2f s en boucle, flux %d/%d (%s)%s%s" % (
+            p, k, len(st), st[k - 1].get("name", "") if st and k <= len(st) else "",
+            "" if same else " · son plat", " : tous essayés" if last else " : flux suivant"), flush=True)
+        PROBE.event("boucle du fournisseur", periode_s=round(p, 2), son_identique=bool(same), flux=k)
+        if st and k <= len(st):
+            FLUX_OK.mark_bad(it.get("gid") or it.get("name", ""), st[k - 1])
+        if last:
+            self._loop_load = self._t_load
+            return False
+        self._manual_stream = False
+        self._filler_url = self._cur_url
+        self.liveStuck.emit("extrait en boucle : chaîne en panne chez le fournisseur sur ce flux")
+        return True
 
     JUMP_N, JUMP_WIN = 3, 45
 
