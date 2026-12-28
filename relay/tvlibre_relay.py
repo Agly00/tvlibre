@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import http.client, urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.24.52"
+VERSION = "1.25.0"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -3529,116 +3529,129 @@ TV_INSTALL = TvInstaller()
 
 
 # ---------------------------------------------------------------- récepteur AirPlay (UxPlay)
-# Le Pi apparaît comme « TV Libre » dans la liste AirPlay de l'iPhone (recopie d'écran, son). Un seul affichage
-# à la fois : dès qu'un iPhone se connecte, l'app télé s'arrête et rend l'écran ; elle revient 5 s après la fin.
+# Le Pi apparaît comme « TV Libre » dans la liste AirPlay (AirFling, Safari…). 29/11 : UxPlay affichait lui-même la
+# vidéo et prenait l'écran au démarrage du Pi, avant l'app télé. 28/12 : UxPlay modifié (tv/airplay/) n'affiche rien,
+# il transmet l'adresse de la vidéo et les commandes à l'app télé (port 8091), qui garde toujours l'écran.
+# Arrêt : touch /etc/tvlibre/airplay-off
 
-AIRPLAY_APT = ["uxplay", "gstreamer1.0-plugins-base", "gstreamer1.0-plugins-good", "gstreamer1.0-plugins-bad",
-               "gstreamer1.0-libav", "gstreamer1.0-alsa"]
+AIRPLAY_COMMIT = "026f9ba0a59d41002958e32f594c50d4be12c687"
+AIRPLAY_APT = ["cmake", "g++", "make", "patch", "pkg-config", "libplist-dev", "libssl-dev", "libavahi-compat-libdnssd-dev",
+               "libgstreamer1.0-dev", "libgstreamer-plugins-base1.0-dev", "gstreamer1.0-plugins-base", "avahi-daemon"]
 AIRPLAY_UNIT = "/etc/systemd/system/tvlibre-airplay.service"
+AIRPLAY_DIR = "/opt/tvlibre-airplay"
+AIRPLAY_OFF = "/etc/tvlibre/airplay-off"
 
 
 class AirPlayReceiver:
+    active = False                         # (l'écran n'est plus jamais prêté)
+
     def __init__(self):
         self.state = "pas encore installé"
-        self.active = False
 
     def describe(self):
-        return {"etat": self.state, "session": self.active}
+        return {"etat": self.state, "session": False}
 
-    def _unit(self):
-        _card, port = TvInstaller.hdmi_port()
-        port = port or 1
-        conn = ""
-        try:
-            cid = open("/sys/class/drm/%s-HDMI-A-%d/connector_id" % (_card, port)).read().strip()
-            conn = " connector-id=%s" % cid
-        except OSError:
-            pass
-        return """[Unit]
-Description=TV Libre : récepteur AirPlay (UxPlay)
+    UNIT = """[Unit]
+Description=TV Libre : récepteur AirPlay (UxPlay, sans affichage)
 After=network-online.target avahi-daemon.service
 Wants=network-online.target
 
 [Service]
-ExecStart=/usr/bin/uxplay -n "TV Libre" -nh -fs -vs "kmssink driver-name=vc4%s" -as "alsasink device=hdmi:CARD=vc4hdmi%d,DEV=0"
+ExecStart=%s/uxplay -n "TV Libre" -nh -ext 8091 -vs 0 -as 0 -p 7000
+Environment=LANG=fr_FR.UTF-8 HOME=/var/lib/tvlibre-airplay
+DynamicUser=yes
+StateDirectory=tvlibre-airplay
+ProtectHome=yes
+NoNewPrivileges=yes
 Restart=always
 RestartSec=5
-Nice=-5
+MemoryMax=200M
 
 [Install]
 WantedBy=multi-user.target
-""" % (conn, port - 1)
+""" % AIRPLAY_DIR
+
+    @staticmethod
+    def _run(cmd, cwd=None, timeout=1800):
+        r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+        if r.returncode:
+            raise RuntimeError("%s : %s" % (os.path.basename(cmd[0]), (r.stderr or r.stdout).strip()[-160:]))
+
+    def build(self, patch, version):
+        """Compilé dans un dossier à part ; le programme en place n'est remplacé qu'à la fin, s'il a réussi"""
+        self.state = "installation des outils"
+        self._run(["apt-get", "install", "-y", "--no-install-recommends"] + AIRPLAY_APT)
+        work = AIRPLAY_DIR + "/.build"
+        shutil.rmtree(work, ignore_errors=True)
+        os.makedirs(work)
+        try:
+            self.state = "téléchargement"
+            data = urllib.request.urlopen("https://codeload.github.com/FDH2/UxPlay/tar.gz/" + AIRPLAY_COMMIT, timeout=180).read()
+            with open(work + "/src.tar.gz", "wb") as f:
+                f.write(data)
+            self._run(["tar", "xzf", "src.tar.gz", "--strip-components=1"], cwd=work)
+            self._run(["patch", "-p1", "-i", patch], cwd=work)
+            self.state = "compilation"
+            os.makedirs(work + "/b")
+            low = ["nice", "-n", "19", "ionice", "-c3"]
+            self._run(low + ["cmake", "..", "-DNO_X11_DEPS=ON"], cwd=work + "/b")
+            self._run(low + ["make", "-j2"], cwd=work + "/b", timeout=3600)
+            os.chmod(work + "/b/uxplay", 0o755)
+            os.replace(work + "/b/uxplay", AIRPLAY_DIR + "/uxplay")
+            with open(AIRPLAY_DIR + "/version", "w") as f:
+                f.write(version)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
 
     def ensure(self):
-        if not shutil.which("uxplay"):
-            self.state = "installation"
-            subprocess.run(["apt-get", "install", "-y", "--no-install-recommends"] + AIRPLAY_APT,
-                           capture_output=True, timeout=1800)
-            if not shutil.which("uxplay"):
-                self.state = "uxplay introuvable dans les paquets"
+        patch = os.path.join(TV_DIR, "airplay", "uxplay-tvlibre.patch")
+        if not os.path.exists(patch):
+            self.state = "en attente de l'app télé"
+            return False
+        version = AIRPLAY_COMMIT[:12] + "-" + hashlib.sha256(open(patch, "rb").read()).hexdigest()[:12]
+        try:
+            cur = open(AIRPLAY_DIR + "/version").read().strip()
+        except OSError:
+            cur = ""
+        new = cur != version or not os.path.exists(AIRPLAY_DIR + "/uxplay")
+        if new:
+            if time.time() < Sessions.remote_busy_until:
+                self.state = "installation dès que la lecture en cours s'arrête"
                 return False
-        unit = self._unit()
-        cur = open(AIRPLAY_UNIT).read() if os.path.exists(AIRPLAY_UNIT) else None
-        if cur != unit:
+            self.build(patch, version)
+            log("AirPlay : récepteur compilé (%s)" % version)
+        old = open(AIRPLAY_UNIT).read() if os.path.exists(AIRPLAY_UNIT) else None
+        if old != self.UNIT:
             with open(AIRPLAY_UNIT, "w") as f:
-                f.write(unit)
+                f.write(self.UNIT)
             subprocess.run(["systemctl", "daemon-reload"], capture_output=True, timeout=60)
-            subprocess.run(["systemctl", "enable", "tvlibre-airplay.service"], capture_output=True, timeout=60)
+            new = True
+        subprocess.run(["systemctl", "enable", "tvlibre-airplay.service"], capture_output=True, timeout=60)
+        if new or sh(["systemctl", "is-active", "tvlibre-airplay"]).strip() != "active":
             subprocess.run(["systemctl", "restart", "tvlibre-airplay.service"], capture_output=True, timeout=60)
-            log("AirPlay : récepteur « TV Libre » (re)lancé")
+            log("AirPlay : récepteur « TV Libre » (re)lancé, sans affichage")
         self.state = "prêt"
         return True
 
-    def _connected(self):
-        # Connexion établie vers le port AirPlay de UxPlay (7000) : un iPhone est en train d'envoyer
-        out = sh(["ss", "-Htn", "state", "established", "( sport = :7000 )"], timeout=5)
-        return bool(out.strip())
-
     def loop(self):
-        # Désactivé par défaut : au démarrage du Pi, uxplay (sortie kmssink) prenait la main sur l'écran avant l'app
-        # télé, qui ne pouvait plus rien afficher (29/11). Réactivation : touch /etc/tvlibre/airplay-actif
-        if not os.path.exists("/etc/tvlibre/airplay-actif"):
-            subprocess.run(["systemctl", "disable", "--now", "tvlibre-airplay.service"], capture_output=True, timeout=60)
-            self.state = "désactivé (à revoir : prenait l'écran)"
-            return
         time.sleep(90)                     # après l'installation de l'app télé
-        try:
-            ok = self.ensure()
-        except Exception as e:
-            self.state = "échec : %s" % str(e)[:100]
-            ok = False
-        if not ok:
-            return
-        quiet_since = None
+        fails = 0
         while True:
-            time.sleep(1)
+            wait = 300
             try:
-                on = self._connected()
-            except Exception:
-                continue
-            if on and not self.active:
-                self.active = True
-                quiet_since = None
-                log("AirPlay : iPhone connecté, l'app télé rend l'écran")
-                subprocess.run(["systemctl", "stop", "tvlibre-tv.service"], capture_output=True, timeout=60)
-                # Secours AirPlay : le téléphone a mis la télé en veille (priorité au téléphone) ; on la rallume sur
-                # cette entrée pour afficher son flux
-                for d in sorted(glob.glob("/dev/cec*")):
-                    subprocess.run(["cec-ctl", "-d", d, "--to", "0", "--image-view-on"], capture_output=True, timeout=8)
-                    m = re.search(r"Physical Address\s*:\s*(\S+)", sh(["cec-ctl", "-d", d]) or "")
-                    subprocess.run(["cec-ctl", "-d", d, "--active-source", "phys-addr=" + (m.group(1) if m else "1.0.0.0")],
-                                   capture_output=True, timeout=8)
-            elif not on and self.active:
-                quiet_since = quiet_since or time.time()
-                if time.time() - quiet_since > 5:
-                    self.active = False
-                    log("AirPlay : fin, retour de l'app télé")
-                    subprocess.run(["systemctl", "start", "tvlibre-tv.service"], capture_output=True, timeout=60)
-                    if os.path.exists("/root/.local/share/tvlibre-tv/veille"):       # elle était en veille : on l'y remet
-                        for d in sorted(glob.glob("/dev/cec*")):
-                            subprocess.run(["cec-ctl", "-d", d, "--to", "0", "--standby"], capture_output=True, timeout=8)
-            elif on:
-                quiet_since = None
+                if os.path.exists(AIRPLAY_OFF):
+                    subprocess.run(["systemctl", "disable", "--now", "tvlibre-airplay.service"], capture_output=True, timeout=60)
+                    self.state = "arrêté (%s)" % AIRPLAY_OFF
+                elif not self.ensure():
+                    wait = 60
+                else:
+                    fails = 0
+            except Exception as e:
+                fails += 1
+                self.state = "échec : %s" % str(e)[:180]
+                log("AirPlay : " + self.state)
+                wait = min(6 * 3600, 600 * 2 ** fails)
+            time.sleep(wait)
 
 
 AIRPLAY_RX = AirPlayReceiver()

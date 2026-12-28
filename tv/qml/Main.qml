@@ -272,6 +272,11 @@ Window {
                     for (var j = 0; j < all[i].streams.length; j++)
                         if (all[i].streams[j].id === q.stream) { playLive(all, i); return }
                 player.play({ kind: "live", id: q.stream, name: q.name || "" }); mode = "live"; showBanner()
+            } else if (q.kind === "airplay") {
+                // vidéo envoyée en AirPlay : remplace ce qui joue, retour au menu à la fin
+                returnArea = ""; tracksOpen = false
+                player.play({ kind: "airplay", id: q.id, url: q.url, name: q.name, host: q.host, _start: q.start > 0 ? q.start + 3 : 0 })
+                mode = "vod"; showBanner()
             } else {
                 player.play({ kind: q.kind, id: q.id, ext: q.ext, name: q.name || "" }); mode = "vod"; showBanner()
             }

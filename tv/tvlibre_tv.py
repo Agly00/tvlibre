@@ -2276,6 +2276,8 @@ class Player(QObject):
     def _url(self, it):
         if self.demo or not self.xt:
             return None
+        if it["kind"] == "airplay":
+            return it.get("url")
         if it["kind"] == "replay":
             return self.xt.timeshift_url(it["id"], it["start"], it["stop"])
         if it["kind"] == "live":
@@ -2326,7 +2328,7 @@ class Player(QObject):
             k = max(1, it.get("_tried", 1))
             print("direct : %s, flux %d/%d (%s)" % (it.get("name", ""), k, len(st),
                   (st[k - 1].get("name", "") if st and k <= len(st) else "")), flush=True)
-        if it["kind"] in ("movie", "episode", "replay"):
+        if it["kind"] in ("movie", "episode", "replay", "airplay"):
             print("lecture : %s « %s » (%s)%s" % (it["kind"], it.get("name", ""), it.get("id", ""),
                   " reprise à %d:%02d" % (start // 60, start % 60) if start else " depuis le début"), flush=True)
         PROBE.begin(it, start, url or "")
@@ -3052,7 +3054,7 @@ class Player(QObject):
         kind = it.get("kind") if it else None
         if kind == "live" and self._playing and not getattr(self, "_asleep", False):
             return dict(getattr(self, "_live_st", {}) or {}), None, time.time(), last_kick
-        if not (self._playing and kind in ("movie", "episode", "replay")) or getattr(self, "_asleep", False):
+        if not (self._playing and kind in ("movie", "episode", "replay", "airplay")) or getattr(self, "_asleep", False):
             return {}, None, time.time(), last_kick
         now = time.time()
         pos = self._tpos
@@ -3061,7 +3063,7 @@ class Player(QObject):
         last_move = max(last_move, self._t_load)
         started = pos is not None
         idle = now - last_move
-        snap = _proxy_snapshot() if kind != "replay" else None
+        snap = _proxy_snapshot() if kind not in ("replay", "airplay") else None
         st = {"show": False, "title": "", "detail": "", "reserve": "", "low": False, "ahead": 0}
         if snap:
             ahead = snap.get("avance_s") or 0
@@ -3077,10 +3079,12 @@ class Player(QObject):
         if not frozen:
             return st, last_pos, last_move, last_kick
         st["show"] = True
-        what = {"movie": "du film", "episode": "de l'épisode", "replay": "du replay"}[kind]
+        what = {"movie": "du film", "episode": "de l'épisode", "replay": "du replay", "airplay": "de la vidéo AirPlay"}[kind]
         if snap is None:
             st["title"] = ("Ouverture %s…" % what) if not started else "Chargement…"
-            if kind != "replay":
+            if kind == "airplay":
+                st["detail"] = "envoyée par %s" % (it.get("host") or "un appareil du réseau")
+            elif kind != "replay":
                 st["detail"] = "intermédiaire des films en cours de relance"
             return st, last_pos, last_move, last_kick
         ahead, muet = snap.get("avance_s") or 0, snap.get("muet_s") or 0
@@ -3242,6 +3246,10 @@ class Player(QObject):
                 self.mpv.play(self._cur_url)
             else:
                 self._next_stream()
+        elif it.get("kind") == "airplay":
+            # Vidéo reçue en AirPlay : fin du film, ou appareil parti ; retour au menu (l'appareil le voit et s'arrête)
+            print("AirPlay : fin (%s) à %d:%02d" % (why[:80], (self._pos or self._pos_last) // 60, (self._pos or self._pos_last) % 60), flush=True)
+            self.finished.emit()
         elif why.startswith("erreur"):
             self._next_stream()
         elif it.get("kind") in ("movie", "episode", "replay"):
@@ -3749,6 +3757,55 @@ def register_video_item():
 class Remote(QObject):
     _ctx = {}
 
+    # Réception AirPlay (28/12) : UxPlay, modifié (airplay/), n'affiche rien ; il passe ici l'adresse de la vidéo et
+    # les commandes. L'écran reste donc toujours à l'app (le 29/11, UxPlay le prenait au démarrage du Pi).
+    _air = None                              # {"id", "t"} : dernière vidéo demandée
+
+    def air_play(self, url, start, host):
+        vid = "air%d" % int(time.time() * 1000)
+        self._air = {"id": vid, "t": time.time()}
+        name = urllib.parse.unquote(urllib.parse.urlparse(url).path.rsplit("/", 1)[-1])
+        name = re.sub(r"\.(mp4|m4v|mov|mkv|avi|ts|m3u8)$", "", name, flags=re.I)
+        name = re.sub(r"[._]+", " ", name).strip()[:80] or "Vidéo AirPlay"
+        q = {"kind": "airplay", "id": vid, "url": url, "name": name, "start": start, "host": host}
+        print("AirPlay : « %s » reçue de %s%s" % (name, host, " à %d s" % start if start > 1 else ""), flush=True)
+        PROBE.event("airplay reçu", depuis=host)
+
+        def go():
+            if self.standby:
+                self.set_standby(False)
+            t0 = time.time()
+            while getattr(self.player, "_asleep", False) and time.time() - t0 < 40:
+                time.sleep(0.5)
+                self._air_touch(vid)
+            if self._air and self._air["id"] == vid:
+                self.playRequest.emit(q)
+        threading.Thread(target=go, daemon=True).start()
+
+    def _air_touch(self, vid):
+        if self._air and self._air["id"] == vid:
+            self._air["t"] = time.time()
+
+    def air_state(self):
+        """« phase durée position en_pause » : attente (ouverture), lecture, fin"""
+        a, p = self._air, self.player
+        if not a:
+            return "fin 0 0 1"
+        it = p._item or {}
+        if p._playing and it.get("id") == a["id"]:
+            a["vu"] = True
+            if p._dur > 0:
+                return "lecture %.3f %.3f %d" % (p._dur, max(0.0, p._pos), 1 if p._paused else 0)
+            return "attente 0 0 0"
+        if not a.get("vu") and time.time() - a["t"] < 10:
+            return "attente 0 0 0"
+        self._air = None
+        return "fin 0 0 1"
+
+    def air_mine(self):
+        p = self.player
+        return bool(self._air and p._playing and (p._item or {}).get("id") == self._air["id"])
+
     @Slot("QVariantMap")
     def setContext(self, ctx):
         """Écran affiché sur la télé (poussé par l'interface à chaque changement), lu par le téléphone"""
@@ -3766,6 +3823,7 @@ class Remote(QObject):
     zapRequest = Signal(int)
     mireRequest = Signal()
     stopRequest = Signal()
+    airPause = Signal()
     standbyChanged = Signal()
     outputSleep = Signal()
     outputWake = Signal()
@@ -4127,6 +4185,31 @@ def serve_remote(remote, player, port=8091):
                     remote._t_sleep = time.time()
                 remote.set_standby(q.get("on") == "0")
                 return self.reply(200, {"ok": True, "standby": remote.standby})
+            if u.path.startswith("/airplay/"):
+                # (réservé au récepteur AirPlay de ce Raspberry)
+                if self.client_address[0] not in ("127.0.0.1", "::1"):
+                    return self.reply(403, {"error": "local"})
+                if u.path == "/airplay/etat":
+                    return self.reply(200, remote.air_state())
+                try:
+                    v = float(q.get("v") or 0)
+                except ValueError:
+                    v = 0.0
+                if u.path == "/airplay/lire":
+                    if not re.match(r"https?://", q.get("url", "")):
+                        return self.reply(400, {"error": "adresse"})
+                    remote.air_play(q["url"], max(0.0, v), urllib.parse.urlparse(q["url"]).hostname or "")
+                elif remote.air_mine():
+                    if u.path == "/airplay/aller":
+                        player.seekTo(v)
+                    elif u.path == "/airplay/vitesse" and (v == 0) != bool(player._paused):
+                        remote.airPause.emit()
+                    elif u.path == "/airplay/stop":
+                        remote._air = None
+                        remote.stopRequest.emit()
+                elif u.path == "/airplay/stop":
+                    remote._air = None
+                return self.reply(200, "ok")
             if u.path == "/reload":
                 remote.reload.emit()
                 return self.reply(200, {"ok": True})
@@ -4195,6 +4278,7 @@ def main():
     if player.external:
         player.on_mpv_key(lambda k: remote.key.emit(k))
     remote.reload.connect(catalog.reapply)
+    remote.airPause.connect(player.togglePause)
     if not args.shot:
         serve_remote(remote, player)
 
