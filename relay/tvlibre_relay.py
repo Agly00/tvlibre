@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import http.client, urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.25.0"
+VERSION = "1.25.1"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -3557,7 +3557,7 @@ After=network-online.target avahi-daemon.service
 Wants=network-online.target
 
 [Service]
-ExecStart=%s/uxplay -n "TV Libre" -nh -ext 8091 -vs 0 -as 0 -p 7000
+ExecStart=%s/uxplay -n "TV Libre" -nh -d 1 -ext 8091 -vs 0 -as 0 -p 7000
 Environment=LANG=fr_FR.UTF-8 HOME=/var/lib/tvlibre-airplay
 DynamicUser=yes
 StateDirectory=tvlibre-airplay
@@ -3780,6 +3780,9 @@ class DiagMailbox:
         if a == "journal_relais":
             return sh(["journalctl", "-u", "tvlibre-relay", "--since", "-%d min" % min(120, int(arg or 10)),
                        "--no-pager"], timeout=60)[-30000:]
+        if a == "journal_airplay":
+            return sh(["journalctl", "-u", "tvlibre-airplay", "--since", "-%d min" % min(120, int(arg or 15)),
+                       "--no-pager", "-o", "short"], timeout=60)[-60000:]
         if a == "dmesg":
             return sh(["dmesg", "-T"], timeout=30)[-20000:]
         if a == "diag_vpn":

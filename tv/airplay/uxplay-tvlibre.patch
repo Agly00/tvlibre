@@ -1,3 +1,162 @@
+diff --git a/lib/http_handlers.h b/lib/http_handlers.h
+index 1eb3687..990c537 100644
+--- a/lib/http_handlers.h
++++ b/lib/http_handlers.h
+@@ -390,6 +390,94 @@ http_handler_reverse(raop_conn_t *conn, http_request_t *request, http_response_t
+     }    
+ }
+ 
++/* TV Libre: progressive video that does not need the HLS playlist machinery.
++   The item sent with POST /play, or with POST /action "playlistInsert", gives either
++   - "Content-Location": a http(s) URL, or
++   - "mediaType" = "file", "host" ("address:port") and "path": a local file that the client's own media server (AVPlayer)
++     serves.  It is fetched from the address the client is connected from, never from another host.
++   Returns a malloc'ed URL, or NULL if the item is not of this kind. */
++static char *
++direct_video_location(raop_conn_t *conn, plist_t item) {
++    raop_t *raop = conn->raop;
++    char *location = NULL;
++    plist_t node = plist_dict_get_item(item, "Content-Location");
++    if (PLIST_IS_STRING(node)) {
++        char *url = NULL;
++        plist_get_string_val(node, &url);
++        if (url && (!strncmp(url, "http://", 7) || !strncmp(url, "https://", 8))) {
++            location = strdup(url);
++        }
++        plist_mem_free(url);
++        return location;
++    }
++    plist_t host_node = plist_dict_get_item(item, "host");
++    plist_t path_node = plist_dict_get_item(item, "path");
++    if (!PLIST_IS_STRING(host_node) || !PLIST_IS_STRING(path_node)) {
++        return NULL;
++    }
++    char *host = NULL;
++    char *path = NULL;
++    plist_get_string_val(host_node, &host);
++    plist_get_string_val(path_node, &path);
++    char *colon = host ? strrchr(host, ':') : NULL;
++    int port = colon ? atoi(colon + 1) : 0;
++    char addr[64] = { '\0' };
++    utils_ipaddress_to_string(conn->remotelen, conn->remote, conn->zone_id, addr, (int) sizeof(addr));
++    if (port > 0 && port < 65536 && path && path[0] == '/' && !strpbrk(path, " \r\n") && addr[0]) {
++        size_t len = strlen(addr) + strlen(path) + 32;
++        location = (char *) malloc(len);
++        if (location) {
++            bool ipv6 = (strchr(addr, ':') != NULL);
++            snprintf(location, len, "http://%s%s%s:%d%s", ipv6 ? "[" : "", addr, ipv6 ? "]" : "", port, path);
++        }
++        logger_log(raop->logger, LOGGER_INFO, "local file served by the client: host %s, path %s -> %s",
++                   host, path, location ? location : "(null)");
++    } else {
++        logger_log(raop->logger, LOGGER_ERR, "local file item with unusable host or path");
++    }
++    plist_mem_free(host);
++    plist_mem_free(path);
++    return location;
++}
++
++/* starts the item if it is a direct video; returns false (and does nothing) otherwise */
++static bool
++start_direct_video(raop_conn_t *conn, plist_t item, const char *session_id) {
++    raop_t *raop = conn->raop;
++    if (!PLIST_IS_DICT(item) || !session_id) {
++        return false;
++    }
++    char *location = direct_video_location(conn, item);
++    if (!location) {
++        return false;
++    }
++    char *uuid = NULL;
++    plist_t uuid_node = plist_dict_get_item(item, "uuid");
++    if (PLIST_IS_STRING(uuid_node)) {
++        plist_get_string_val(uuid_node, &uuid);
++    }
++    const char *id_str = (uuid && strlen(uuid) == 36) ? uuid : "00000000-0000-0000-0000-000000000000";
++    double start = 0.0;
++    plist_t start_node = plist_dict_get_item(item, "Start-Position-Seconds");
++    if (start_node && plist_get_node_type(start_node) == PLIST_REAL) {
++        plist_get_real_val(start_node, &start);
++    }
++    raop_destroy_airplay_video(raop, -1);
++    raop->airplay_video[0] = airplay_video_init(raop, raop->port, raop->lang, raop->lang_subtitles, raop->lang_system);
++    raop->current_video = raop->airplay_video[0] ? 0 : -1;
++    airplay_video_t *airplay_video = raop->airplay_video[0];
++    if (airplay_video) {
++        set_apple_session_id(airplay_video, session_id, strlen(session_id));
++        set_playback_uuid(airplay_video, id_str, strlen(id_str));
++        set_start_position_seconds(airplay_video, (float) start);
++        set_playback_location(airplay_video, location, strlen(location));
++        raop->callbacks.on_video_play(raop->callbacks.cls, location, (float) start);
++    }
++    plist_mem_free(uuid);
++    free(location);
++    return airplay_video != NULL;
++}
++
+ /* the POST /action request from Client to Server on the AirPlay http channel follows a POST /event "FCUP Request"
+  from Server to Client on the reverse http channel, for a HLS playlist (first the Master Playlist, then the Media Playlists
+  listed in the Master Playlist.     The POST /action request contains the playlist requested by the Server in
+@@ -410,6 +498,36 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t
+     char *type = NULL;
+     bool logger_debug = (logger_get_level(raop->logger) >= LOGGER_DEBUG);
+ 
++    /* AVPlayer replacing its item: playlistRemove, then playlistInsert (there is no current video in between) */
++    {
++        int len = 0;
++        const char *data = http_request_get_data(request, &len);
++        plist_t root = NULL;
++        bool started = false;
++        if (data && len > 0) {
++            plist_from_bin(data, len, &root);
++        }
++        if (PLIST_IS_DICT(root)) {
++            plist_t type_node = plist_dict_get_item(root, "type");
++            plist_t params = plist_dict_get_item(root, "params");
++            char *t = NULL;
++            if (PLIST_IS_STRING(type_node)) {
++                plist_get_string_val(type_node, &t);
++            }
++            if (t && !strcmp(t, "playlistInsert") && PLIST_IS_DICT(params)) {
++                started = start_direct_video(conn, plist_dict_get_item(params, "item"),
++                                             http_request_get_header(request, "X-Apple-Session-ID"));
++            }
++            plist_mem_free(t);
++        }
++        if (root) {
++            plist_free(root);
++        }
++        if (started) {
++            return;
++        }
++    }
++
+     /* fetched only after the locals above are initialized: post_action_error releases them */
+     airplay_video = (airplay_video_t *) hls_get_current_video(raop);
+     if (!airplay_video) {
+@@ -727,6 +845,11 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
+ 
+     plist_from_bin(request_data, request_datalen, &req_root_node);
+ 
++    if (start_direct_video(conn, req_root_node, apple_session_id)) {
++        plist_free(req_root_node);
++        return;
++    }
++
+     plist_t req_uuid_node = plist_dict_get_item(req_root_node, "uuid");
+     if (!req_uuid_node) {
+        goto play_error;
+@@ -910,9 +1033,7 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
+         plist_free(req_root_node);
+     }
+     logger_log(raop->logger, LOGGER_ERR, "Could not find valid Plist Data for POST/play request, Unhandled");
+-    http_response_init(response, "HTTP/1.1", 400, "Bad Request");
+-    http_response_set_disconnect(response, 1);
+-    raop->callbacks.conn_reset(raop->callbacks.cls, 2);
++    http_response_init(response, "HTTP/1.1", 400, "Bad Request");   /* TV Libre: the connection is kept */
+ }
+ 
+ /* the HLS handler handles http requests GET /[uri] on the HLS channel from the media player to the Server, asking for
 diff --git a/uxplay.cpp b/uxplay.cpp
 index 86e84cc..2a7ef88 100644
 --- a/uxplay.cpp

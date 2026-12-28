@@ -3766,6 +3766,8 @@ class Remote(QObject):
         self._air = {"id": vid, "t": time.time()}
         name = urllib.parse.unquote(urllib.parse.urlparse(url).path.rsplit("/", 1)[-1])
         name = re.sub(r"\.(mp4|m4v|mov|mkv|avi|ts|m3u8)$", "", name, flags=re.I)
+        if re.fullmatch(r"[0-9A-Fa-f-]{32,36}", name):
+            name = ""                        # (fichier servi par le lecteur d'Apple : nom interne, sans intérêt)
         name = re.sub(r"[._]+", " ", name).strip()[:80] or "Vidéo AirPlay"
         q = {"kind": "airplay", "id": vid, "url": url, "name": name, "start": start, "host": host}
         print("AirPlay : « %s » reçue de %s%s" % (name, host, " à %d s" % start if start > 1 else ""), flush=True)
