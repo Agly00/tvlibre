@@ -22,7 +22,7 @@ import collections, glob, hashlib, io, json, math, os, re, shutil, socket, struc
 import http.client, urllib.request, urllib.parse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-VERSION = "1.25.1"
+VERSION = "1.26.0"
 PORT = int(os.environ.get("TVLIBRE_PORT", "8090"))
 RUN = os.environ.get("TVLIBRE_RUN", "/run/tvlibre")
 UA = "VLC/3.0.21 LibVLC/3.0.21"
@@ -3656,6 +3656,25 @@ WantedBy=multi-user.target
 
 AIRPLAY_RX = AirPlayReceiver()
 
+# Annonce sur le réseau local, pour AirFling (28/12) : la télé apparaît dans sa liste d'appareils
+CAST_SERVICE = """<?xml version="1.0" standalone='no'?>
+<!DOCTYPE service-group SYSTEM "avahi-service.dtd">
+<service-group><name>TV Libre</name>
+<service protocol="ipv4"><type>_tvlibre._tcp</type><port>8091</port></service></service-group>
+"""
+
+
+def announce_cast(path="/etc/avahi/services/tvlibre.service"):
+    try:
+        if os.path.isdir(os.path.dirname(path)) and (not os.path.exists(path) or open(path).read() != CAST_SERVICE):
+            with open(path + ".tmp", "w") as f:
+                f.write(CAST_SERVICE)
+            os.chmod(path + ".tmp", 0o644)
+            os.replace(path + ".tmp", path)          # (avahi relit ce dossier de lui-même)
+            log("annonce réseau « TV Libre » posée")
+    except OSError as e:
+        log("annonce réseau : %s" % e)
+
 
 # ---------------------------------------------------------------- boîte aux lettres de diagnostic (GitHub)
 # Claude dépose une demande dans le dépôt privé tvlibre-diag (requests/<id>.json) ; le relais la relève toutes les
@@ -5695,6 +5714,7 @@ def main():
     threading.Thread(target=updater, daemon=True).start()
     threading.Thread(target=TV_INSTALL.loop, daemon=True).start()
     threading.Thread(target=AIRPLAY_RX.loop, daemon=True).start()
+    announce_cast()
     threading.Thread(target=DIAG.loop, daemon=True).start()
     threading.Thread(target=tv_watchdog, daemon=True).start()
     threading.Thread(target=remote_guard, daemon=True).start()

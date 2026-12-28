@@ -275,7 +275,8 @@ Window {
             } else if (q.kind === "airplay") {
                 // vidéo envoyée en AirPlay : remplace ce qui joue, retour au menu à la fin
                 returnArea = ""; tracksOpen = false
-                player.play({ kind: "airplay", id: q.id, url: q.url, name: q.name, host: q.host, _start: q.start > 0 ? q.start + 3 : 0 })
+                player.play({ kind: "airplay", id: q.id, url: q.url, name: q.name, host: q.host, _start: q.start > 0 ? q.start + 3 : 0,
+                              _aid: q.aid, _sid: q.sid, _sub: q.sub || "" })
                 mode = "vod"; showBanner()
             } else {
                 player.play({ kind: q.kind, id: q.id, ext: q.ext, name: q.name || "" }); mode = "vod"; showBanner()

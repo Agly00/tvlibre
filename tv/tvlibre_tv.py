@@ -2274,10 +2274,10 @@ class Player(QObject):
             pass
 
     def _url(self, it):
+        if it["kind"] == "airplay" and not self.demo:
+            return it.get("url")
         if self.demo or not self.xt:
             return None
-        if it["kind"] == "airplay":
-            return it.get("url")
         if it["kind"] == "replay":
             return self.xt.timeshift_url(it["id"], it["start"], it["stop"])
         if it["kind"] == "live":
@@ -3079,7 +3079,7 @@ class Player(QObject):
         if not frozen:
             return st, last_pos, last_move, last_kick
         st["show"] = True
-        what = {"movie": "du film", "episode": "de l'épisode", "replay": "du replay", "airplay": "de la vidéo AirPlay"}[kind]
+        what = {"movie": "du film", "episode": "de l'épisode", "replay": "du replay", "airplay": "de la vidéo"}[kind]
         if snap is None:
             st["title"] = ("Ouverture %s…" % what) if not started else "Chargement…"
             if kind == "airplay":
@@ -3248,7 +3248,7 @@ class Player(QObject):
                 self._next_stream()
         elif it.get("kind") == "airplay":
             # Vidéo reçue en AirPlay : fin du film, ou appareil parti ; retour au menu (l'appareil le voit et s'arrête)
-            print("AirPlay : fin (%s) à %d:%02d" % (why[:80], (self._pos or self._pos_last) // 60, (self._pos or self._pos_last) % 60), flush=True)
+            print("vidéo du réseau : fin (%s) à %d:%02d" % (why[:80], (self._pos or self._pos_last) // 60, (self._pos or self._pos_last) % 60), flush=True)
             self.finished.emit()
         elif why.startswith("erreur"):
             self._next_stream()
@@ -3532,6 +3532,12 @@ class Player(QObject):
         """Sous-titres choisis sur la fiche (16/12) : « no » = aucun (sauf sous-titres forcés : passages en langue
         étrangère), « fr » = français complets. Appliqué une fois par lecture, dès que mpv connaît les pistes."""
         it = self._item or {}
+        if it.get("kind") == "airplay" and not getattr(self, "_subs_done", True) and self.mpv and \
+                any(t.get("type") == "video" for t in (self._tracks or [])):
+            self._subs_done = True
+            if it.get("_sid") is not None:           # (AirFling : pistes choisies sur le Mac)
+                self.castTracks(it.get("_aid"), it["_sid"], it.get("_sub"))
+            return
         if getattr(self, "_subs_done", True) or it.get("kind") not in ("movie", "episode") or not self.mpv:
             return
         subs = [t for t in (self._tracks or []) if t.get("type") == "sub"]
@@ -3548,6 +3554,20 @@ class Player(QObject):
             sid = forced[0]["id"] if forced else None
         self.mpv.send(["set_property", "sid", sid if sid else "no"])
         print("sous-titres : %s → %s" % (want, sid or "aucun"), flush=True)
+
+    def castTracks(self, aid, sid, sub=""):
+        """Pistes désignées par leur rang dans le fichier (0 = première), -1 = aucun sous-titre / son par défaut"""
+        def nth(kind, n):
+            l = [t for t in (self._tracks or []) if t.get("type") == kind and not t.get("external")]
+            n = int(n) if n is not None else -1
+            return l[n]["id"] if 0 <= n < len(l) else None
+        a = nth("audio", aid)
+        if a:
+            self.mpv.send(["set_property", "aid", a])
+        if sub:
+            self.mpv.send(["sub-add", sub, "select"])
+        else:
+            self.mpv.send(["set_property", "sid", nth("sub", sid) or "no"])
 
     @Slot(str, int)
     def selectTrack(self, kind, tid):
@@ -3761,16 +3781,17 @@ class Remote(QObject):
     # les commandes. L'écran reste donc toujours à l'app (le 29/11, UxPlay le prenait au démarrage du Pi).
     _air = None                              # {"id", "t"} : dernière vidéo demandée
 
-    def air_play(self, url, start, host):
+    def air_play(self, url, start, host, **more):
+        """more : titre, aid et sid (rang de la piste dans le fichier, -1 = aucune), sub (sous-titres à part)"""
         vid = "air%d" % int(time.time() * 1000)
         self._air = {"id": vid, "t": time.time()}
         name = urllib.parse.unquote(urllib.parse.urlparse(url).path.rsplit("/", 1)[-1])
         name = re.sub(r"\.(mp4|m4v|mov|mkv|avi|ts|m3u8)$", "", name, flags=re.I)
         if re.fullmatch(r"[0-9A-Fa-f-]{32,36}", name):
             name = ""                        # (fichier servi par le lecteur d'Apple : nom interne, sans intérêt)
-        name = re.sub(r"[._]+", " ", name).strip()[:80] or "Vidéo AirPlay"
-        q = {"kind": "airplay", "id": vid, "url": url, "name": name, "start": start, "host": host}
-        print("AirPlay : « %s » reçue de %s%s" % (name, host, " à %d s" % start if start > 1 else ""), flush=True)
+        name = (more.pop("titre", "") or re.sub(r"[._]+", " ", name)).strip()[:80] or "Vidéo AirPlay"
+        q = dict({"kind": "airplay", "id": vid, "url": url, "name": name, "start": start, "host": host}, **more)
+        print("vidéo du réseau : « %s » reçue de %s%s" % (name, host, " à %d s" % start if start > 1 else ""), flush=True)
         PROBE.event("airplay reçu", depuis=host)
 
         def go():
@@ -3783,6 +3804,7 @@ class Remote(QObject):
             if self._air and self._air["id"] == vid:
                 self.playRequest.emit(q)
         threading.Thread(target=go, daemon=True).start()
+        return vid
 
     def _air_touch(self, vid):
         if self._air and self._air["id"] == vid:
@@ -4003,6 +4025,56 @@ def serve_remote(remote, player, port=8091):
             self.end_headers()
             self.wfile.write(body)
 
+        def cast(self, what, q):
+            """Envoi direct d'un ordinateur du réseau (AirFling, 28/12). Le film est lu chez celui qui l'envoie, nulle
+            part ailleurs ; les commandes ne touchent que cette vidéo, jamais une chaîne mise entre-temps."""
+            host = self.client_address[0].replace("::ffff:", "")
+
+            def num(k, d=0.0):
+                try:
+                    v = float(q.get(k, d))
+                    return v if v == v and abs(v) < 1e7 else d
+                except ValueError:
+                    return d
+            if what == "appareil":
+                return self.reply(200, {"nom": "TV Libre", "type": "tvlibre", "version": 1})
+            if what == "lire":
+                for k in ("url", "sub"):
+                    if (k == "url" or q.get(k)) and not (re.match(r"http://", q.get(k, "")) and
+                                                         urllib.parse.urlparse(q[k]).hostname == host):
+                        return self.reply(403, {"error": "la vidéo doit venir de l'appareil qui l'envoie"})
+                vid = remote.air_play(q["url"], max(0.0, num("v")), host, titre=q.get("titre", ""),
+                                      aid=int(num("aid", -1)), sid=int(num("sid", -1)), sub=q.get("sub", ""))
+                return self.reply(200, {"id": vid})
+            mine = bool(remote._air) and remote._air["id"] == q.get("id")
+            if what == "etat":
+                phase, dur, pos, pause = (remote.air_state() if mine else "fin 0 0 1").split()
+                vol = player._vol
+                return self.reply(200, {"phase": phase, "duree": float(dur), "position": float(pos),
+                                        "pause": pause == "1", "volume": 0 if vol["mute"] else min(100, vol["volume"])})
+            if not mine:
+                return self.reply(409, {"error": "la télé lit autre chose"})
+            if what == "stop":
+                live = remote.air_mine()
+                remote._air = None
+                if live:
+                    remote.stopRequest.emit()
+            elif not remote.air_mine():
+                return self.reply(409, {"error": "pas encore en lecture"})
+            elif what == "aller":
+                player.seekTo(num("v"))
+            elif what == "pause":
+                if (num("v") > 0) != bool(player._paused):
+                    remote.airPause.emit()
+            elif what == "volume":
+                v = player.set_volume(volume=max(0, min(100, num("v"))))
+                remote.volumeShown.emit(int(round(v["volume"])), v["mute"])
+            elif what == "pistes":
+                player.castTracks(num("aid", -1), num("sid", -1))
+            else:
+                return self.reply(404, {"error": "inconnu"})
+            return self.reply(200, {"ok": True})
+
         def do_GET(self):
             u = urllib.parse.urlparse(self.path)
             q = dict(urllib.parse.parse_qsl(u.query))
@@ -4212,6 +4284,8 @@ def serve_remote(remote, player, port=8091):
                 elif u.path == "/airplay/stop":
                     remote._air = None
                 return self.reply(200, "ok")
+            if u.path.startswith("/cast/"):
+                return self.cast(u.path[6:], q)
             if u.path == "/reload":
                 remote.reload.emit()
                 return self.reply(200, {"ok": True})
