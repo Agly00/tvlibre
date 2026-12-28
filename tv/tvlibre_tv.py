@@ -3247,7 +3247,7 @@ class Player(QObject):
             else:
                 self._next_stream()
         elif it.get("kind") == "airplay":
-            # Vidéo reçue en AirPlay : fin du film, ou appareil parti ; retour au menu (l'appareil le voit et s'arrête)
+            # Vidéo envoyée par AirFling : fin du film, ou appareil parti ; retour au menu (l'appareil le voit et s'arrête)
             print("vidéo du réseau : fin (%s) à %d:%02d" % (why[:80], (self._pos or self._pos_last) // 60, (self._pos or self._pos_last) % 60), flush=True)
             self.finished.emit()
         elif why.startswith("erreur"):
@@ -3777,8 +3777,7 @@ def register_video_item():
 class Remote(QObject):
     _ctx = {}
 
-    # Réception AirPlay (28/12) : UxPlay, modifié (airplay/), n'affiche rien ; il passe ici l'adresse de la vidéo et
-    # les commandes. L'écran reste donc toujours à l'app (le 29/11, UxPlay le prenait au démarrage du Pi).
+    # Vidéo envoyée par un ordinateur du réseau (AirFling, commandes /cast/). Type interne : « airplay ».
     _air = None                              # {"id", "t"} : dernière vidéo demandée
 
     def air_play(self, url, start, host, **more):
@@ -3789,10 +3788,10 @@ class Remote(QObject):
         name = re.sub(r"\.(mp4|m4v|mov|mkv|avi|ts|m3u8)$", "", name, flags=re.I)
         if re.fullmatch(r"[0-9A-Fa-f-]{32,36}", name):
             name = ""                        # (fichier servi par le lecteur d'Apple : nom interne, sans intérêt)
-        name = (more.pop("titre", "") or re.sub(r"[._]+", " ", name)).strip()[:80] or "Vidéo AirPlay"
+        name = (more.pop("titre", "") or re.sub(r"[._]+", " ", name)).strip()[:80] or "Vidéo"
         q = dict({"kind": "airplay", "id": vid, "url": url, "name": name, "start": start, "host": host}, **more)
         print("vidéo du réseau : « %s » reçue de %s%s" % (name, host, " à %d s" % start if start > 1 else ""), flush=True)
-        PROBE.event("airplay reçu", depuis=host)
+        PROBE.event("vidéo du réseau reçue", depuis=host)
 
         def go():
             if self.standby:
@@ -4022,8 +4021,11 @@ def serve_remote(remote, player, port=8091):
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.end_headers()
+                self.wfile.write(body)
+            except (ConnectionResetError, BrokenPipeError):
+                pass                             # (appareil parti avant la réponse)
 
         def cast(self, what, q):
             """Envoi direct d'un ordinateur du réseau (AirFling, 28/12). Le film est lu chez celui qui l'envoie, nulle
@@ -4259,31 +4261,6 @@ def serve_remote(remote, player, port=8091):
                     remote._t_sleep = time.time()
                 remote.set_standby(q.get("on") == "0")
                 return self.reply(200, {"ok": True, "standby": remote.standby})
-            if u.path.startswith("/airplay/"):
-                # (réservé au récepteur AirPlay de ce Raspberry)
-                if self.client_address[0] not in ("127.0.0.1", "::1"):
-                    return self.reply(403, {"error": "local"})
-                if u.path == "/airplay/etat":
-                    return self.reply(200, remote.air_state())
-                try:
-                    v = float(q.get("v") or 0)
-                except ValueError:
-                    v = 0.0
-                if u.path == "/airplay/lire":
-                    if not re.match(r"https?://", q.get("url", "")):
-                        return self.reply(400, {"error": "adresse"})
-                    remote.air_play(q["url"], max(0.0, v), urllib.parse.urlparse(q["url"]).hostname or "")
-                elif remote.air_mine():
-                    if u.path == "/airplay/aller":
-                        player.seekTo(v)
-                    elif u.path == "/airplay/vitesse" and (v == 0) != bool(player._paused):
-                        remote.airPause.emit()
-                    elif u.path == "/airplay/stop":
-                        remote._air = None
-                        remote.stopRequest.emit()
-                elif u.path == "/airplay/stop":
-                    remote._air = None
-                return self.reply(200, "ok")
             if u.path.startswith("/cast/"):
                 return self.cast(u.path[6:], q)
             if u.path == "/reload":
