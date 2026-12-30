@@ -372,6 +372,7 @@ class Catalog(QObject):
         except Exception as e:
             self.status.emit("Catalogue injoignable : %s" % str(e)[:80])
         self._loading = False
+        self.vodChanged.emit()
         self.changed.emit()
         self.epgReady.emit("*")
 
@@ -564,10 +565,6 @@ class Catalog(QObject):
     def loading(self):
         return self._loading
 
-    @Property("QVariantList", notify=changed)
-    def groups(self):
-        return self._groups
-
     @Slot(int, result="QVariantList")
     def channels(self, gi):
         if 0 <= gi < len(self._groups):
@@ -578,20 +575,22 @@ class Catalog(QObject):
     # plus tout le catalogue (des milliers d'affiches converties pour l'interface : 20 s figée sur le Raspberry)
     progressChanged = Signal()
 
-    @Property("QVariantList", notify=changed)
-    def movieRows(self):
-        return self._movie_rows
+    # Listes lues par l'interface : toujours par cette fonction, jamais par une propriété. Une propriété est relue et
+    # reconvertie en entier à chaque case consultée : avec 90 catégories, 91 conversions de tout le catalogue à
+    # chaque passage sur Films ou Séries (30/12 : 12 s figées sur le Raspberry). Ici : une seule.
+    vodChanged = Signal()
 
-    @Property("QVariantList", notify=progressChanged)
+    @Slot(str, result="QVariantList")
+    def listOf(self, what):
+        return {"movies": lambda: self._movie_rows, "series": lambda: self._series_rows,
+                "search": lambda: getattr(self, "_search_rows", []), "flat": lambda: self._flat,
+                "groups": lambda: self._groups, "movieCont": self.movieContinue,
+                "seriesCont": self.seriesContinue}[what]()
+
     def movieContinue(self):
         cont = [dict(v["item"], progress=v["pos"] / max(1, v["dur"])) for v in WATCH.in_progress("movie") if "item" in v]
         return [{"title": "En cours", "items": cont}] if cont else []
 
-    @Property("QVariantList", notify=changed)
-    def seriesRows(self):
-        return self._series_rows
-
-    @Property("QVariantList", notify=progressChanged)
     def seriesContinue(self):
         # « En cours » comme sur le téléphone : une affiche par série, sur l'épisode le plus récent. Un épisode vu
         # jusqu'au bout garde la série dans « En cours », sur l'épisode suivant (09/12 : S01E01 vu en entier depuis la
@@ -641,10 +640,6 @@ class Catalog(QObject):
                 rows = [{"title": "Aucun résultat pour « %s »" % q, "items": []}]
         self._search_rows = rows
         self.changed.emit()
-
-    @Property("QVariantList", notify=changed)
-    def searchRows(self):
-        return getattr(self, "_search_rows", [])
 
     @Slot(str, result="QVariantMap")
     def epg(self, sid):
@@ -706,10 +701,6 @@ class Catalog(QObject):
             e = self._epg.get(sid) or {}
             e.pop("_loading", None)
             self._epg[sid] = e
-
-    @Property("QVariantList", notify=changed)
-    def allChannels(self):
-        return self._flat
 
     guideReady = Signal(str)
 

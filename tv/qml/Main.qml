@@ -243,10 +243,17 @@ Window {
     property string toast: ""
     readonly property bool searchActive: page === 5
     // rangées du catalogue lues une fois par chargement ; « En cours » ajoutée devant (seule recalculée au retrait)
-    property var movieBase: catalog.movieRows
-    property var seriesBase: catalog.seriesRows
-    readonly property var contRows: page === 1 ? catalog.movieContinue : page === 2 ? catalog.seriesContinue : []
-    readonly property var baseRows: page === 5 ? catalog.searchRows : page === 1 ? movieBase : page === 2 ? seriesBase : []
+    // (listes demandées par catalog.listOf, une seule conversion ; une propriété Python serait reconvertie à chaque case)
+    property var movieBase: catalog.listOf("movies")
+    property var seriesBase: catalog.listOf("series")
+    property var searchBase: catalog.listOf("search")
+    property var flatChannels: catalog.listOf("flat")
+    property var groupList: catalog.listOf("groups")
+    property int progTick: 0
+    readonly property var movieCont: { progTick; return catalog.listOf("movieCont") }
+    readonly property var seriesCont: { progTick; return catalog.listOf("seriesCont") }
+    readonly property var contRows: page === 1 ? movieCont : page === 2 ? seriesCont : []
+    readonly property var baseRows: page === 5 ? searchBase : page === 1 ? movieBase : page === 2 ? seriesBase : []
     // temps d'affichage d'une section (boîte noire : vérifie la lenteur au changement Direct / Films / Séries)
     property real tPage: 0
     onPageChanged: { tPage = Date.now(); Qt.callLater(function() { var d = Date.now() - tPage; if (d > 300) console.log("section " + pages[page] + " affichée en " + d + " ms") }) }
@@ -257,7 +264,12 @@ Window {
         function onInfoReady(id, info) { if (detailItem && String(detailItem.id) === String(id)) detailInfo = info }
         function onEpisodesReady(id, list, err) { episodesArrived(id, list, err) }
         function onNotice(t) { noticeText = t; noticeTimer.restart() }
-        function onChanged() { groupChannels = catalog.channels(groupIndex) }
+        function onChanged() {
+            groupList = catalog.listOf("groups"); flatChannels = catalog.listOf("flat"); searchBase = catalog.listOf("search")
+            groupChannels = catalog.channels(groupIndex)
+        }
+        function onVodChanged() { movieBase = catalog.listOf("movies"); seriesBase = catalog.listOf("series") }
+        function onProgressChanged() { progTick++ }
         function onEpgReady(sid) { epgTick++ }
         function onGuideReady(sid) { guideTick++ }
     }
@@ -267,7 +279,7 @@ Window {
         // « Regarder sur la télé » depuis l'iPhone
         function onPlayRequest(q) {
             if (q.kind === "live") {
-                var all = catalog.allChannels
+                var all = flatChannels
                 for (var i = 0; i < all.length; i++)
                     for (var j = 0; j < all[i].streams.length; j++)
                         if (all[i].streams[j].id === q.stream) { playLive(all, i); return }
@@ -291,7 +303,7 @@ Window {
             if (q.length === 0) { if (mode === "menu" && page === 5) { rowIndex = 0; area = "rail" } return }
             if (player.playing && player.item.kind !== "live") player.stop()
             detailItem = null; openSeries = null; returnArea = ""
-            mode = "menu"; page = 5; rowIndex = 0; area = (catalog.searchRows.length && catalog.searchRows[0].items.length) ? "rows" : "rail"
+            mode = "menu"; page = 5; rowIndex = 0; area = (searchBase.length && searchBase[0].items.length) ? "rows" : "rail"
         }
     }
 
@@ -449,7 +461,7 @@ Window {
     }
     function browseTo(num) {
         if (mode !== "live") return
-        var lists = [liveList, catalog.allChannels]
+        var lists = [liveList, flatChannels]
         for (var l = 0; l < lists.length; l++)
             for (var i = 0; i < lists[l].length; i++)
                 if (String(lists[l][i].num) === String(num)) {
@@ -482,7 +494,7 @@ Window {
             progOffset += k === "right" ? 1 : -1
             browseTimer.restart()
         } else if (k === "left" || k === "right") {
-            var n = catalog.groups.length
+            var n = groupList.length
             if (n < 2) return
             groupIndex = (groupIndex + (k === "left" ? -1 : 1) + n) % n
             playLive(catalog.channels(groupIndex), 0)
@@ -679,7 +691,7 @@ Window {
             return
         }
         if (area === "groups") {
-            var n = catalog.groups.length
+            var n = groupList.length
             if (k === "left") { if (groupIndex === 0) area = "rail"; else groupIndex-- }
             else if (k === "right") groupIndex = Math.min(n - 1, groupIndex + 1)
             else if (k === "down" || k === "ok") area = "grid"
@@ -748,7 +760,7 @@ Window {
         }
     }
 
-    function guideList(i) { guideTick; var c = catalog.allChannels[i]; return c ? catalog.guide(c.id) : [] }
+    function guideList(i) { guideTick; var c = flatChannels[i]; return c ? catalog.guide(c.id) : [] }
     function guideProg(i, t) {
         var l = guideList(i)
         for (var j = 0; j < l.length; j++) if (l[j].start <= t && l[j].stop > t) return { p: l[j], j: j }
@@ -759,7 +771,7 @@ Window {
         if (guideCursor > guideT0 + guideSpan - 600) guideT0 = Math.floor(guideCursor / 1800) * 1800 - guideSpan + 3600
     }
     function guideKey(k) {
-        var n = catalog.allChannels.length
+        var n = flatChannels.length
         if (k === "up") { if (guideRow > 0) guideRow--; else area = "rail" }
         else if (k === "down") guideRow = Math.min(n - 1, guideRow + 1)
         else if (k === "left" || k === "right") {
@@ -776,17 +788,17 @@ Window {
             keepVisible()
         }
         else if (k === "ok") {
-            var ch = catalog.allChannels[guideRow], hit = guideProg(guideRow, guideCursor), now = Date.now() / 1000
+            var ch = flatChannels[guideRow], hit = guideProg(guideRow, guideCursor), now = Date.now() / 1000
             if (!ch) return
             if (!hit || (hit.p.start <= now && hit.p.stop > now)) {
                 // Émission en cours : reprise à son début si la chaîne a le replay, sinon le direct
-                if (!(hit && ch.archive > 0 && startOver(ch))) playLive(catalog.allChannels, guideRow)
+                if (!(hit && ch.archive > 0 && startOver(ch))) playLive(flatChannels, guideRow)
             }
             else if (hit.p.archive) { player.playReplay(ch, hit.p.start, hit.p.stop, hit.p.title); mode = "vod"; showBanner() }
             else if (hit.p.start > now) { showToast(catalog.record(ch.id, hit.p.start, hit.p.stop, hit.p.title) + " : " + hit.p.title) }
         }
         else if (k === "play") {
-            var c2 = catalog.allChannels[guideRow], h2 = guideProg(guideRow, guideCursor)
+            var c2 = flatChannels[guideRow], h2 = guideProg(guideRow, guideCursor)
             if (c2 && h2) showToast(catalog.record(c2.id, h2.p.start, h2.p.stop, h2.p.title) + " : " + h2.p.title)
         }
         else if (k === "back") area = "rail"
@@ -924,7 +936,7 @@ Window {
                         id: groupsView
                         width: parent.width; height: 64
                         orientation: ListView.Horizontal; spacing: 14
-                        model: catalog.groups
+                        model: groupList
                         currentIndex: groupIndex
                         highlightMoveDuration: 200
                         preferredHighlightBegin: 0; preferredHighlightEnd: width * 0.6
@@ -1175,7 +1187,7 @@ Window {
                     ListView {
                         id: guideView
                         y: 50; width: parent.width; height: parent.height - 110
-                        model: catalog.allChannels
+                        model: flatChannels
                         currentIndex: guideRow
                         clip: true; spacing: 6
                         highlightMoveDuration: 150
@@ -1398,7 +1410,7 @@ Window {
                     spacing: 18
                     Text { text: liveBanner.ch.num || ""; color: accent; font.pixelSize: 34; font.weight: Font.Bold }
                     Text { text: liveBanner.ch.name || ""; color: fg; font.pixelSize: 34; font.weight: Font.Bold }
-                    Text { text: browsing ? "Aperçu  ·  OK pour regarder" : ((catalog.groups[groupIndex] || {}).name || "")
+                    Text { text: browsing ? "Aperçu  ·  OK pour regarder" : ((groupList[groupIndex] || {}).name || "")
                            color: browsing ? accent : dim; font.pixelSize: 24; font.weight: browsing ? Font.DemiBold : Font.Normal
                            anchors.bottom: parent.bottom; anchors.bottomMargin: 4 }
                     Text { text: player.source; color: accent; font.pixelSize: 24; anchors.bottom: parent.bottom; anchors.bottomMargin: 4 }
